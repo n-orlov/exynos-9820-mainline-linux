@@ -2,16 +2,25 @@
 /*
  * Samsung Exynos 9820 DECON (display controller) as a DRM CRTC.
  *
- * Only the DisplayPort instance (DECON_T, id 2, video mode, hardware trigger)
- * is handled: it blends the windows into an output FIFO that the DP link
- * controller pulls through the long-hop channel; the DP controller is the
- * timing master, DECON has no timing registers of its own.
+ * Two instances are handled:
+ *
+ * - DECON_T (id 2, video mode, hardware trigger) blends its windows into an
+ *   output FIFO that the DisplayPort link controller pulls through the
+ *   long-hop channel; the DP controller is the timing master, DECON has no
+ *   timing registers of its own.
+ *
+ * - DECON_F (id 0, DSI command mode) pushes a frame to DSIM0 on every panel
+ *   TE while its hardware trigger is unmasked. The bootloader leaves it
+ *   running with window 5 / channel 0 scanning its own framebuffer (DSC and
+ *   the data path already set up), so this driver adopts that state instead
+ *   of re-initialising it: planes are re-pointed between frames with the
+ *   trigger masked, and "off" is a masked trigger (the panel keeps the last
+ *   frame in its memory; the panel driver puts it to sleep). A stopped
+ *   DECON_F is only initialised from scratch for a panel without DSC.
  *
  * The six blender windows are one pool shared by the three DECONs and their
- * registers live only in DECON0's address space; DECON0 (the panel, left
- * running by the bootloader) owns window 5 and channel 0, so this driver
- * never touches those and only does read-modify-write on the few DECON0
- * registers the DP path needs.
+ * registers live only in DECON0's address space; DECON_T uses windows from 4
+ * down, DECON_F window 5 (the bootloader's), each only touching its own.
  *
  * Register sequences from the vendor cal_9820/decon_reg.c and Google's GPL
  * exynos_drm_decon.c for the same IP.
@@ -42,10 +51,13 @@
 #include "exynos9820_drm.h"
 #include "exynos9820_dpu_regs.h"
 
-/* window 5 belongs to the bootloader's panel path on DECON0 */
-#define DECON_FIRST_FREE_WINDOW	4
+/* window 5 belongs to the bootloader's panel path on DECON0; DECON_T counts down from 4 */
+#define DECON_F_WINDOW		5
+#define DECON_T_FIRST_WINDOW	4
 /* no frame start for this long after an update: DECON has stalled */
 #define DECON_STALL_MS		150
+/* a command-mode frame takes one TE period; the vendor waits 50 ms for idle */
+#define DECON_IDLE_US		50000
 
 static inline u32 decon_read(struct exynos9820_decon *decon, u32 off)
 {
@@ -149,8 +161,30 @@ static int decon_wait_run(struct exynos9820_decon *decon, bool run, unsigned int
 					 !!(val & GLOBAL_CONTROL_RUN_STATUS) == run, 10, timeout_us);
 }
 
+static int decon_wait_idle(struct exynos9820_decon *decon, unsigned int timeout_us)
+{
+	u32 val;
+
+	return readl_poll_timeout(decon->regs + GLOBAL_CONTROL, val,
+				  val & GLOBAL_CONTROL_IDLE_STATUS, 100, timeout_us);
+}
+
+/* command mode: no frame starts on the TE while the trigger is masked */
+static void decon_trigger_mask(struct exynos9820_decon *decon, bool mask)
+{
+	decon_update(decon, HW_SW_TRIG_CONTROL, HW_TRIG_MASK_DECON, mask ? HW_TRIG_MASK_DECON : 0);
+}
+
+static void decon_irq_enable(struct exynos9820_decon *decon)
+{
+	decon_write(decon, INTERRUPT_PENDING, INT_PEND_FRAME_DONE | INT_PEND_FRAME_START);
+	decon_write(decon, EXTRA_INTERRUPT_PENDING, INT_PEND_RESOURCE_CONFLICT | INT_PEND_TIME_OUT);
+	decon_write(decon, EXTRA_INTERRUPT_ENABLE, INT_EN_RESOURCE_CONFLICT | INT_EN_TIME_OUT);
+	decon_write(decon, INTERRUPT_ENABLE, INT_EN_FRAME_START | INT_EN_EXTRA | INT_EN);
+}
+
 /* decon_reg_init() for the DP output: everything but the start */
-static void decon_hw_init(struct exynos9820_decon *decon)
+static void decon_hw_init_dp(struct exynos9820_decon *decon)
 {
 	u32 size = SIZE_VALUE(decon->width, decon->height);
 
@@ -175,17 +209,60 @@ static void decon_hw_init(struct exynos9820_decon *decon)
 	decon_update(decon, OUTFIFO_TH_CONTROL_0, OUTFIFO_TH_MASK, OUTFIFO_TH_1H);
 	decon_update(decon, GLOBAL_CONTROL, GLOBAL_CONTROL_DECON_EN_F, 0);
 
-	decon_write(decon, INTERRUPT_PENDING, INT_PEND_FRAME_DONE | INT_PEND_FRAME_START);
-	decon_write(decon, EXTRA_INTERRUPT_PENDING, INT_PEND_RESOURCE_CONFLICT | INT_PEND_TIME_OUT);
-	decon_write(decon, EXTRA_INTERRUPT_ENABLE, INT_EN_RESOURCE_CONFLICT | INT_EN_TIME_OUT);
-	decon_write(decon, INTERRUPT_ENABLE, INT_EN_FRAME_START | INT_EN_EXTRA | INT_EN);
+	decon_irq_enable(decon);
+}
+
+/*
+ * decon_reg_init() for DSIM0 in command mode, without DSC (the vendor's
+ * DECON0_NOCOMP_OUTFIFO0_DSIMIF0 path). Only used when DECON_F is found
+ * stopped; the panel of this phone runs DSC, which S-Boot has configured and
+ * this driver adopts (see decon_crtc_atomic_enable), so this path is for a
+ * panel that was powered down and brought back without compression.
+ */
+static void decon_hw_init_dsim(struct exynos9820_decon *decon)
+{
+	u32 size = SIZE_VALUE(decon->width, decon->height);
+
+	if (decon->sysreg)
+		regmap_set_bits(decon->sysreg, DISP_DPU_TE_QACTIVE_PLL_EN, BIT(0));
+	decon_update(decon, CLOCK_CONTROL_0, CLOCK_CONTROL_0_CG_MASK, 0);
+	decon_update(decon, CLOCK_CONTROL_0, CLOCK_CONTROL_0_TE_QACTIVE_PLL_ON,
+		     CLOCK_CONTROL_0_TE_QACTIVE_PLL_ON);
+
+	decon_write(decon, SRAM_SHARE_ENABLE, SRAM0_SHARE);
+	decon_update(decon, GLOBAL_CONTROL,
+		     GLOBAL_CONTROL_OPERATION_MODE_CMD | GLOBAL_CONTROL_TEN_BPC_MODE,
+		     GLOBAL_CONTROL_OPERATION_MODE_CMD);
+	decon_write(decon, BLENDER_BG_IMAGE_SIZE_0, size);
+	decon_write(decon, SCALED_SIZE_CONTROL_0, size);
+	/* TE from the DSIM (HW_TRIG_SEL 0), masked until the first frame */
+	decon_update(decon, HW_SW_TRIG_CONTROL,
+		     HW_TRIG_SEL_MASK | HW_TRIG_EN | HW_TRIG_MASK_DECON | SW_TRIG_EN,
+		     HW_TRIG_EN | HW_TRIG_MASK_DECON);
+	decon_update(decon, OUTFIFO_DATA_ORDER_CONTROL, OUTFIFO_PIXEL_ORDER_MASK, 0);
+	decon_update(decon, DATA_PATH_CONTROL_2, COMP_OUTIF_PATH_MASK, COMP_OUTIF_PATH_DSIMIF0);
+	decon_update(decon, DSIM_CONNECTION_CONTROL, DSIM_CONNECTION_SEL_DSIM0_MASK, 0);
+	decon_write(decon, OUTFIFO_SIZE_CONTROL_0, size);
+	decon_update(decon, OUTFIFO_TH_CONTROL_0, OUTFIFO_TH_MASK, OUTFIFO_TH_1H);
+	decon_update(decon, GLOBAL_CONTROL, GLOBAL_CONTROL_DECON_EN_F, 0);
+
+	decon_irq_enable(decon);
+}
+
+static void decon_hw_init(struct exynos9820_decon *decon)
+{
+	if (decon->cmd_mode)
+		decon_hw_init_dsim(decon);
+	else
+		decon_hw_init_dp(decon);
 }
 
 /*
  * Latch a frame: decon_reg_all_win_shadow_update_req() + decon_reg_start().
  * Every frame goes through the global update with DECON_EN(_F) set, as the
- * vendor and Google drivers do. The stall watchdog is armed here and
- * disarmed by the next frame start.
+ * vendor and Google drivers do. In video mode the stall watchdog is armed
+ * here and disarmed by the next frame start; in command mode the trigger is
+ * unmasked and the frame leaves on the next TE.
  */
 static void decon_hw_commit(struct exynos9820_decon *decon)
 {
@@ -197,6 +274,11 @@ static void decon_hw_commit(struct exynos9820_decon *decon)
 		     GLOBAL_CONTROL_DECON_EN | GLOBAL_CONTROL_DECON_EN_F);
 	decon_update(decon, SHADOW_REG_UPDATE_REQ, SHADOW_REG_UPDATE_REQ_GLOBAL,
 		     SHADOW_REG_UPDATE_REQ_GLOBAL);
+	if (decon->cmd_mode) {
+		decon_trigger_mask(decon, false);
+		decon->running = true;
+		return;
+	}
 	if (!decon->running) {
 		ret = decon_wait_run(decon, true, 20000);
 		if (ret)
@@ -245,6 +327,23 @@ static void decon_hw_stop(struct exynos9820_decon *decon)
 	decon_write(decon, INTERRUPT_PENDING, INT_PEND_FRAME_DONE | INT_PEND_FRAME_START |
 		    INT_PEND_EXTRA);
 	decon->running = false;
+	decon->adopted = false;
+}
+
+/*
+ * Command mode "off": mask the trigger and let the frame in flight finish.
+ * DECON stays enabled with its windows, DSC and data path intact; the panel
+ * shows its last frame until its driver puts it to sleep.
+ */
+static void decon_hw_blank(struct exynos9820_decon *decon)
+{
+	decon_trigger_mask(decon, true);
+	if (decon_wait_idle(decon, DECON_IDLE_US))
+		dev_warn(decon->dev, "not idle after masking the trigger (%#x)\n",
+			 decon_read(decon, GLOBAL_CONTROL));
+	decon_write(decon, INTERRUPT_ENABLE, 0);
+	decon_write(decon, INTERRUPT_PENDING, INT_PEND_FRAME_DONE | INT_PEND_FRAME_START |
+		    INT_PEND_EXTRA);
 }
 
 /* Bring a stalled DECON back with the planes' last configuration. */
@@ -257,6 +356,13 @@ static void decon_hw_restart(struct exynos9820_decon *decon)
 	dev_warn(decon->dev, "no frame start after the update (SHADOW %#x, GC %#x, EXTRA %#x): restart %u\n",
 		 decon_read(decon, SHADOW_REG_UPDATE_REQ), decon_read(decon, GLOBAL_CONTROL),
 		 decon_read(decon, EXTRA_INTERRUPT_PENDING), decon->restarts);
+	if (decon->cmd_mode) {
+		/* never re-initialise the panel path: the trigger/TE state is all we touch */
+		decon_trigger_mask(decon, true);
+		decon_wait_idle(decon, DECON_IDLE_US);
+		decon_trigger_mask(decon, false);
+		return;
+	}
 	decon_hw_stop(decon);
 	decon_hw_init(decon);
 	for (i = 0; i < decon->num_planes; i++) {
@@ -352,19 +458,59 @@ static enum drm_mode_status decon_crtc_mode_valid(struct drm_crtc *crtc,
 	return MODE_OK;
 }
 
+/*
+ * Take over a DECON_F the bootloader left running: nothing is written except
+ * the interrupt registers. The planes re-point the window to their buffers
+ * on the first flush (between frames, trigger masked).
+ */
+static void decon_adopt(struct exynos9820_decon *decon)
+{
+	u32 gc = decon_read(decon, GLOBAL_CONTROL);
+	u32 bg = decon_read(decon, BLENDER_BG_IMAGE_SIZE_0);
+	unsigned int w = bg & 0x3fff, h = (bg >> 16) & 0x3fff;
+
+	dev_info(decon->dev,
+		 "adopting the running DECON%u: GC %#x trig %#x path %#x win_en %#x chmap %#x %ux%u occupancy %#x %#x %#x\n",
+		 decon->id, gc, decon_read(decon, HW_SW_TRIG_CONTROL),
+		 decon_read(decon, DATA_PATH_CONTROL_2), decon_read(decon, DATA_PATH_CONTROL_0),
+		 decon_read(decon, DATA_PATH_CONTROL_1), w, h,
+		 decon_read(decon, RESOURCE_OCCUPANCY_INFO_0),
+		 decon_read(decon, RESOURCE_OCCUPANCY_INFO_1),
+		 decon_read(decon, RESOURCE_OCCUPANCY_INFO_2));
+	if (!(gc & GLOBAL_CONTROL_OPERATION_MODE_CMD))
+		dev_warn(decon->dev, "DECON%u is in video mode, expected command mode\n", decon->id);
+	if (w != decon->width || h != decon->height)
+		dev_warn(decon->dev, "DECON%u blends %ux%u, the mode is %ux%u\n", decon->id, w, h,
+			 decon->width, decon->height);
+	decon->adopted = true;
+	decon->running = true;
+	decon_irq_enable(decon);
+}
+
 static void decon_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
 {
 	struct exynos9820_decon *decon = crtc_to_decon(crtc);
 	const struct drm_display_mode *mode = &crtc->state->adjusted_mode;
+	bool hw_running = decon_read(decon, GLOBAL_CONTROL) & GLOBAL_CONTROL_RUN_STATUS;
 
 	guard(mutex)(&decon->hw_lock);
-	if (decon_read(decon, GLOBAL_CONTROL) & GLOBAL_CONTROL_RUN_STATUS) {
+	decon->width = mode->hdisplay;
+	decon->height = mode->vdisplay;
+	if (decon->cmd_mode && (hw_running || decon->adopted)) {
+		if (!decon->adopted)
+			decon_adopt(decon);
+		else
+			decon_irq_enable(decon);	/* back from a blank */
+		decon->last_frame_start = jiffies;
+		dev_info(decon->dev, "enabled for %ux%u (adopted)\n", decon->width, decon->height);
+		drm_crtc_vblank_on(crtc);
+		return;
+	}
+	if (hw_running) {
 		dev_warn(decon->dev, "already running at enable, stopping first\n");
 		decon->running = true;
 		decon_hw_stop(decon);
 	}
-	decon->width = mode->hdisplay;
-	decon->height = mode->vdisplay;
 	decon_hw_init(decon);
 	decon->last_frame_start = jiffies;
 	dev_info(decon->dev, "enabled for %ux%u\n", decon->width, decon->height);
@@ -379,10 +525,15 @@ static void decon_crtc_atomic_disable(struct drm_crtc *crtc, struct drm_atomic_c
 	cancel_delayed_work(&decon->stall_work);
 	drm_crtc_vblank_off(crtc);
 	scoped_guard(mutex, &decon->hw_lock) {
-		if (decon->running)
-			decon_hw_stop(decon);
-		for (i = 0; i < decon->num_planes; i++)
-			decon->planes[i]->enabled = false;
+		if (decon->cmd_mode && decon->adopted) {
+			/* keep the bootloader's configuration: blank only */
+			decon_hw_blank(decon);
+		} else {
+			if (decon->running)
+				decon_hw_stop(decon);
+			for (i = 0; i < decon->num_planes; i++)
+				decon->planes[i]->enabled = false;
+		}
 	}
 
 	spin_lock_irq(&crtc->dev->event_lock);
@@ -391,7 +542,7 @@ static void decon_crtc_atomic_disable(struct drm_crtc *crtc, struct drm_atomic_c
 		crtc->state->event = NULL;
 	}
 	spin_unlock_irq(&crtc->dev->event_lock);
-	dev_info(decon->dev, "disabled\n");
+	dev_info(decon->dev, "disabled%s\n", decon->adopted ? " (blanked)" : "");
 }
 
 static void decon_crtc_atomic_begin(struct drm_crtc *crtc, struct drm_atomic_commit *state)
@@ -400,6 +551,19 @@ static void decon_crtc_atomic_begin(struct drm_crtc *crtc, struct drm_atomic_com
 
 	/* held until atomic_flush: the planes program the hardware in between */
 	mutex_lock(&decon->hw_lock);
+	if (decon->cmd_mode) {
+		/*
+		 * Reprogram the channel only between frames: no new frame on
+		 * the TE, and the one in flight finished.
+		 */
+		if (decon->running) {
+			decon_trigger_mask(decon, true);
+			if (decon_wait_idle(decon, DECON_IDLE_US))
+				dev_warn_ratelimited(decon->dev, "not idle before the update (%#x)\n",
+						     decon_read(decon, GLOBAL_CONTROL));
+		}
+		return;
+	}
 	/* the previous frame's registers must have been latched before we touch them */
 	if (decon->running && decon_wait_update_done(decon, 40000))
 		decon_hw_restart(decon);
@@ -443,6 +607,48 @@ static const struct drm_crtc_helper_funcs decon_crtc_helper_funcs = {
  * Component
  */
 
+/*
+ * The DPP channels of this DECON: the "samsung,dpps" phandles, or (older
+ * device trees) every channel not claimed by another DECON.
+ */
+static int decon_pick_planes(struct exynos9820_decon *decon, struct exynos9820_drm *priv)
+{
+	struct device_node *np = decon->dev->of_node;
+	int n = of_count_phandle_with_args(np, "samsung,dpps", NULL);
+	unsigned int i, j;
+
+	decon->num_planes = 0;
+	for (i = 0; i < priv->num_dpps; i++) {
+		struct exynos9820_dpp *dpp = priv->dpps[i];
+		bool mine = false;
+
+		if (dpp->decon)
+			continue;
+		if (n <= 0) {
+			mine = true;
+		} else {
+			for (j = 0; j < n; j++) {
+				struct device_node *dn = of_parse_phandle(np, "samsung,dpps", j);
+
+				mine = dn == dpp->dev->of_node;
+				of_node_put(dn);
+				if (mine)
+					break;
+			}
+		}
+		if (!mine)
+			continue;
+		if (decon->num_planes > decon->first_win) {
+			dev_warn(decon->dev, "no window left for %s\n", dev_name(dpp->dev));
+			break;
+		}
+		dpp->win = decon->first_win - decon->num_planes;
+		dpp->decon = decon;
+		decon->planes[decon->num_planes++] = dpp;
+	}
+	return decon->num_planes ? 0 : -ENODEV;
+}
+
 static int decon_bind(struct device *dev, struct device *master, void *data)
 {
 	struct exynos9820_decon *decon = dev_get_drvdata(dev);
@@ -450,29 +656,29 @@ static int decon_bind(struct device *dev, struct device *master, void *data)
 	struct exynos9820_drm *priv = to_exynos9820_drm(drm);
 	struct drm_connector *connector;
 	struct exynos9820_crtc *crtc;
+	struct drm_plane *primary;
 	unsigned int i;
 	int ret;
 
-	if (priv->decon) {
-		dev_err(dev, "only one DECON is supported\n");
-		return -EBUSY;
-	}
+	if (priv->num_decons >= EXYNOS9820_MAX_DECONS)
+		return -ENOSPC;
 	if (!priv->num_dpps) {
 		dev_err(dev, "no DPP channel bound\n");
 		return -ENODEV;
 	}
 
-	decon->num_planes = 0;
-	for (i = 0; i < priv->num_dpps && i <= DECON_FIRST_FREE_WINDOW; i++) {
-		struct exynos9820_dpp *dpp = priv->dpps[i];
-
-		dpp->win = DECON_FIRST_FREE_WINDOW - i;
-		dpp->decon = decon;
-		decon->planes[decon->num_planes++] = dpp;
+	ret = decon_pick_planes(decon, priv);
+	if (ret)
+		return dev_err_probe(dev, ret, "no DPP channel for DECON%u\n", decon->id);
+	for (i = 0; i < decon->num_planes; i++) {
+		ret = exynos9820_dpp_create_plane(decon->planes[i], drm,
+						  i ? DRM_PLANE_TYPE_OVERLAY : DRM_PLANE_TYPE_PRIMARY);
+		if (ret)
+			return ret;
 	}
 
-	crtc = drmm_crtc_alloc_with_planes(drm, struct exynos9820_crtc, base,
-					   &decon->planes[0]->plane->base, NULL,
+	primary = &decon->planes[0]->plane->base;
+	crtc = drmm_crtc_alloc_with_planes(drm, struct exynos9820_crtc, base, primary, NULL,
 					   &decon_crtc_funcs, "decon%u", decon->id);
 	if (IS_ERR(crtc))
 		return PTR_ERR(crtc);
@@ -483,7 +689,8 @@ static int decon_bind(struct device *dev, struct device *master, void *data)
 		decon->planes[i]->plane->base.possible_crtcs = drm_crtc_mask(&crtc->base);
 
 	decon->encoder = &crtc->encoder;
-	ret = drm_simple_encoder_init(drm, decon->encoder, DRM_MODE_ENCODER_TMDS);
+	ret = drm_simple_encoder_init(drm, decon->encoder,
+				      decon->cmd_mode ? DRM_MODE_ENCODER_DSI : DRM_MODE_ENCODER_TMDS);
 	if (ret)
 		return ret;
 	decon->encoder->possible_crtcs = drm_crtc_mask(&crtc->base);
@@ -491,7 +698,7 @@ static int decon_bind(struct device *dev, struct device *master, void *data)
 	ret = drm_bridge_attach(decon->encoder, decon->bridge, NULL,
 				DRM_BRIDGE_ATTACH_NO_CONNECTOR);
 	if (ret)
-		return dev_err_probe(dev, ret, "attaching the DP bridge\n");
+		return dev_err_probe(dev, ret, "attaching the output bridge\n");
 
 	connector = drm_bridge_connector_init(drm, decon->encoder);
 	if (IS_ERR(connector))
@@ -500,9 +707,10 @@ static int decon_bind(struct device *dev, struct device *master, void *data)
 	if (ret)
 		return ret;
 
-	priv->decon = decon;
-	dev_info(dev, "DECON%u: %u plane(s), window %u first\n", decon->id,
-		 decon->num_planes, DECON_FIRST_FREE_WINDOW);
+	priv->decons[priv->num_decons++] = decon;
+	dev_info(dev, "DECON%u (%s): %u plane(s), window %u first\n", decon->id,
+		 decon->cmd_mode ? "DSI command mode" : "DP video mode", decon->num_planes,
+		 decon->first_win);
 	return 0;
 }
 
@@ -510,14 +718,32 @@ static void decon_unbind(struct device *dev, struct device *master, void *data)
 {
 	struct exynos9820_decon *decon = dev_get_drvdata(dev);
 	struct exynos9820_drm *priv = to_exynos9820_drm((struct drm_device *)data);
+	unsigned int i;
 
 	cancel_delayed_work_sync(&decon->stall_work);
-	scoped_guard(mutex, &decon->hw_lock)
-		if (decon->running)
+	scoped_guard(mutex, &decon->hw_lock) {
+		if (decon->cmd_mode && decon->adopted) {
+			/* leave the panel path as we found it, frames flowing */
+			decon_trigger_mask(decon, false);
+			decon_write(decon, INTERRUPT_ENABLE, 0);
+		} else if (decon->running) {
 			decon_hw_stop(decon);
+		}
+	}
+	for (i = 0; i < decon->num_planes; i++) {
+		decon->planes[i]->decon = NULL;
+		decon->planes[i]->enabled = false;
+	}
+	decon->num_planes = 0;
 	decon->crtc = NULL;
 	decon->encoder = NULL;
-	priv->decon = NULL;
+	for (i = 0; i < priv->num_decons; i++)
+		if (priv->decons[i] == decon) {
+			memmove(&priv->decons[i], &priv->decons[i + 1],
+				(priv->num_decons - i - 1) * sizeof(priv->decons[0]));
+			priv->num_decons--;
+			break;
+		}
 }
 
 static const struct component_ops decon_component_ops = {
@@ -530,7 +756,7 @@ static int decon_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct exynos9820_decon *decon;
 	struct resource *res;
-	unsigned int i;
+	unsigned int i, nirq;
 	int ret;
 
 	decon = devm_kzalloc(dev, sizeof(*decon), GFP_KERNEL);
@@ -546,19 +772,31 @@ static int decon_probe(struct platform_device *pdev)
 	ret = of_property_read_u32(dev->of_node, "samsung,decon-id", &decon->id);
 	if (ret || decon->id > 2)
 		return dev_err_probe(dev, -EINVAL, "samsung,decon-id\n");
+	if (!(exynos9820_drm_decon_mask & BIT(decon->id))) {
+		dev_info(dev, "DECON%u left alone (decons=%#x)\n", decon->id,
+			 exynos9820_drm_decon_mask);
+		return -ENODEV;
+	}
+	/* DECON_F is the panel's: DSI command mode, the bootloader's window 5 */
+	decon->cmd_mode = decon->id == 0;
+	decon->first_win = decon->cmd_mode ? DECON_F_WINDOW : DECON_T_FIRST_WINDOW;
 
 	decon->regs = devm_platform_ioremap_resource_byname(pdev, "decon");
 	if (IS_ERR(decon->regs))
 		return PTR_ERR(decon->regs);
 	/*
-	 * The window pool and the DP connection register are in DECON0's space,
-	 * which the panel's bootloader-configured path still uses: map without
-	 * claiming the region.
+	 * The window pool and the DP/DSIM connection registers are in DECON0's
+	 * space, which the panel's bootloader-configured path still uses: map
+	 * without claiming the region. For DECON0 itself that is the same block.
 	 */
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "shared");
 	if (!res)
 		return dev_err_probe(dev, -EINVAL, "no shared register region\n");
-	decon->win_regs = devm_ioremap(dev, res->start, resource_size(res));
+	if (decon->id == 0 && res->start == platform_get_resource_byname(pdev, IORESOURCE_MEM,
+									  "decon")->start)
+		decon->win_regs = decon->regs;
+	else
+		decon->win_regs = devm_ioremap(dev, res->start, resource_size(res));
 	if (!decon->win_regs)
 		return -ENOMEM;
 
@@ -574,7 +812,9 @@ static int decon_probe(struct platform_device *pdev)
 	if (IS_ERR(decon->aclk))
 		return dev_err_probe(dev, PTR_ERR(decon->aclk), "aclk\n");
 
-	for (i = 0; i < 3; i++) {
+	/* frame_start, frame_done, extra; DECON_F also lists the TE line, unused here */
+	nirq = platform_irq_count(pdev);
+	for (i = 0; i < min(nirq, 3u); i++) {
 		int irq = platform_get_irq(pdev, i);
 
 		if (irq < 0)
@@ -584,20 +824,28 @@ static int decon_probe(struct platform_device *pdev)
 			return dev_err_probe(dev, ret, "irq %u\n", i);
 	}
 
+	decon->fb_region = of_parse_phandle(dev->of_node, "memory-region", 0);
+
 	decon->bridge = devm_drm_of_get_bridge(dev, dev->of_node, 0, 0);
-	if (IS_ERR(decon->bridge))
+	if (IS_ERR(decon->bridge)) {
+		of_node_put(decon->fb_region);
 		return dev_err_probe(dev, PTR_ERR(decon->bridge), "output bridge\n");
+	}
 
 	if (decon_read(decon, GLOBAL_CONTROL) & GLOBAL_CONTROL_RUN_STATUS)
-		dev_warn(dev, "DECON%u is running at probe (%#x)\n", decon->id,
-			 decon_read(decon, GLOBAL_CONTROL));
+		dev_info(dev, "DECON%u is running at probe (%#x)%s\n", decon->id,
+			 decon_read(decon, GLOBAL_CONTROL),
+			 decon->cmd_mode ? ": will be adopted" : "");
 
 	return component_add(dev, &decon_component_ops);
 }
 
 static void decon_remove(struct platform_device *pdev)
 {
+	struct exynos9820_decon *decon = platform_get_drvdata(pdev);
+
 	component_del(&pdev->dev, &decon_component_ops);
+	of_node_put(decon->fb_region);
 }
 
 static const struct of_device_id decon_of_match[] = {

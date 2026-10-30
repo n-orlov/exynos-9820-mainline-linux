@@ -248,18 +248,12 @@ static const struct drm_plane_funcs dpp_plane_funcs = {
  * Component
  */
 
-static int dpp_bind(struct device *dev, struct device *master, void *data)
+/* The DECON that picked this channel creates its plane: primary for its first one. */
+int exynos9820_dpp_create_plane(struct exynos9820_dpp *dpp, struct drm_device *drm,
+				enum drm_plane_type type)
 {
-	struct exynos9820_dpp *dpp = dev_get_drvdata(dev);
-	struct drm_device *drm = data;
-	struct exynos9820_drm *priv = to_exynos9820_drm(drm);
 	struct exynos9820_plane *plane;
-	enum drm_plane_type type;
 
-	if (priv->num_dpps >= EXYNOS9820_MAX_DPPS)
-		return -ENOSPC;
-
-	type = priv->num_dpps ? DRM_PLANE_TYPE_OVERLAY : DRM_PLANE_TYPE_PRIMARY;
 	plane = drmm_universal_plane_alloc(drm, struct exynos9820_plane, base, 0,
 					   &dpp_plane_funcs, dpp_formats, ARRAY_SIZE(dpp_formats),
 					   NULL, type, "dpp%u", dpp->channel);
@@ -268,6 +262,17 @@ static int dpp_bind(struct device *dev, struct device *master, void *data)
 	plane->dpp = dpp;
 	dpp->plane = plane;
 	drm_plane_helper_add(&plane->base, &dpp_plane_helper_funcs);
+	return 0;
+}
+
+static int dpp_bind(struct device *dev, struct device *master, void *data)
+{
+	struct exynos9820_dpp *dpp = dev_get_drvdata(dev);
+	struct drm_device *drm = data;
+	struct exynos9820_drm *priv = to_exynos9820_drm(drm);
+
+	if (priv->num_dpps >= EXYNOS9820_MAX_DPPS)
+		return -ENOSPC;
 
 	priv->dpps[priv->num_dpps++] = dpp;
 	return 0;

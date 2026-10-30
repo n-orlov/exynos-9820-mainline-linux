@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * Samsung Exynos 9820 DPU DRM driver: DECON_T CRTC + DPP/IDMA planes feeding
- * the DisplayPort bridge.
+ * Samsung Exynos 9820 DPU DRM driver: DECON CRTCs + DPP/IDMA planes feeding
+ * the DisplayPort bridge (DECON_T) or the DSIM bridge and the panel (DECON_F).
  */
 #ifndef __EXYNOS9820_DRM_H__
 #define __EXYNOS9820_DRM_H__
@@ -16,6 +16,7 @@
 #include <drm/drm_plane.h>
 
 #define EXYNOS9820_MAX_DPPS	6
+#define EXYNOS9820_MAX_DECONS	3
 #define EXYNOS9820_NUM_WINDOWS	6
 
 struct device;
@@ -69,6 +70,15 @@ struct exynos9820_decon {
 	struct regmap *sysreg;
 	struct clk *aclk;
 	unsigned int id;
+	/*
+	 * DECON_F (id 0) drives the DSI panel in command mode: frames go out on
+	 * the panel's TE through the hardware trigger, and the bootloader left
+	 * it running. It is adopted as it is (DSC, data path, SRAM untouched)
+	 * and blanked by masking the trigger, never stopped or re-initialised.
+	 */
+	bool cmd_mode;
+	bool adopted;			/* running at enable: configuration taken over */
+	unsigned int first_win;		/* highest window this DECON uses */
 	struct exynos9820_crtc *crtc;
 	struct drm_encoder *encoder;
 	struct drm_bridge *bridge;
@@ -81,13 +91,15 @@ struct exynos9820_decon {
 	unsigned int restarts;
 	struct exynos9820_dpp *planes[EXYNOS9820_MAX_DPPS];
 	unsigned int num_planes;
+	struct device_node *fb_region;	/* the bootloader framebuffer (simpledrm) it takes over */
 };
 
 struct exynos9820_drm {
 	struct drm_device *drm;
 	struct exynos9820_dpp *dpps[EXYNOS9820_MAX_DPPS];
 	unsigned int num_dpps;
-	struct exynos9820_decon *decon;
+	struct exynos9820_decon *decons[EXYNOS9820_MAX_DECONS];
+	unsigned int num_decons;
 };
 
 static inline struct exynos9820_drm *to_exynos9820_drm(struct drm_device *drm)
@@ -112,8 +124,13 @@ void exynos9820_decon_set_window(struct exynos9820_decon *decon, unsigned int wi
 void exynos9820_decon_clear_window(struct exynos9820_decon *decon, unsigned int win);
 
 /* DPP channel control for the CRTC */
+int exynos9820_dpp_create_plane(struct exynos9820_dpp *dpp, struct drm_device *drm,
+				enum drm_plane_type type);
 void exynos9820_dpp_reset(struct exynos9820_dpp *dpp);
 void exynos9820_dpp_program(struct exynos9820_dpp *dpp);
+
+/* which DECON instances the driver binds (bit n = DECON n); set from the module parameter */
+extern unsigned int exynos9820_drm_decon_mask;
 
 extern struct platform_driver exynos9820_decon_driver;
 extern struct platform_driver exynos9820_dpp_driver;

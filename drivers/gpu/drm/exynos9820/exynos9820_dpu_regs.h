@@ -46,6 +46,9 @@
 #define  SHADOW_REG_UPDATE_REQ_WIN(w)		BIT(w)
 #define  SHADOW_REG_UPDATE_REQ_FOR_DECON	GENMASK(5, 0)
 #define HW_SW_TRIG_CONTROL			0x0070
+#define  HW_TRIG_SEL_MASK			GENMASK(25, 24)	/* 0: TE from DSIM0 */
+#define  HW_TRIG_SKIP_MASK			GENMASK(23, 16)
+#define  SW_TRIG_EN				BIT(8)
 #define  HW_TRIG_MASK_DECON			BIT(4)
 #define  HW_TRIG_EN				BIT(0)
 #define SCALED_SIZE_CONTROL_0			0x00a0
@@ -67,7 +70,13 @@
 #define  WIN_CHMAP(w, ch)			((ch) << ((w) * 4))
 #define DATA_PATH_CONTROL_2			0x0230
 #define  COMP_OUTIF_PATH_MASK			GENMASK(7, 0)
+#define  COMP_OUTIF_PATH_DSIMIF0		BIT(0)
 #define  COMP_OUTIF_PATH_DPIF			BIT(3)
+#define  COMP_OUTIF_PATH_DSC0			BIT(4)
+#define  COMP_OUTIF_PATH_DSC1			BIT(5)
+#define  COMP_OUTIF_PATH_DSCC			BIT(7)
+#define DSIM_CONNECTION_CONTROL			0x0250	/* DECON0 space: which DECON feeds DSIM0 */
+#define  DSIM_CONNECTION_SEL_DSIM0_MASK		GENMASK(2, 0)
 #define DP_CONNECTION_CONTROL			0x0270
 #define  DP_CONNECTION_SEL_DP0_MASK		GENMASK(2, 0)
 #define  SIZE_VALUE(w, h)			(((h) << 16) | (w))
