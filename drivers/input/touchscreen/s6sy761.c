@@ -449,7 +449,8 @@ static int s6sy761_probe(struct i2c_client *client)
 
 	err = s6sy761_hw_init(sdata, &max_x, &max_y);
 	if (err)
-		return err;
+		return dev_err_probe(&client->dev, err,
+				     "failed to initialize the controller\n");
 
 	sdata->input = devm_input_allocate_device(&client->dev);
 	if (!sdata->input)
