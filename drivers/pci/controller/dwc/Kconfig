@@ -400,6 +400,17 @@ config PCI_EXYNOS
 	  hardware and therefore the driver re-uses the DesignWare core
 	  functions to implement the driver.
 
+config PCIE_EXYNOS9820
+	tristate "Samsung Exynos 9820 PCIe controller"
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	depends on PCI_MSI
+	select PCIE_DW_HOST
+	help
+	  Enables support for the PCIe GEN2 host controller in the Samsung
+	  Exynos 9820 SoC (the Wi-Fi link on the Galaxy S10 family). It is a
+	  DesignWare controller with Samsung's ELBI glue and an integrated
+	  PMA/PCS PHY.
+
 config PCIE_FU740
 	bool "SiFive FU740 PCIe controller"
 	depends on PCI_MSI
