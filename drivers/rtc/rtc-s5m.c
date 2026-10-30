@@ -24,9 +24,9 @@
  * firmware, next to the regulators. Keep it read-only (no time, alarm or
  * control writes) until the register map has been verified on hardware.
  */
-static bool s2mps19_rw;
+static bool s2mps19_rw = true;
 module_param(s2mps19_rw, bool, 0444);
-MODULE_PARM_DESC(s2mps19_rw, "Allow writes to the S2MPS19 RTC (default: read-only)");
+MODULE_PARM_DESC(s2mps19_rw, "Allow writes to the S2MPS19 RTC (default: yes; 0 = read-only)");
 
 /*
  * Maximum number of retries for checking changes in UDR field
