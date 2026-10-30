@@ -40,7 +40,54 @@ static enum power_supply_property max77705_charger_props[] = {
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
 	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
+	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
 };
+
+/*
+ * CHG_CNFG_00 MODE[3:0]: bit 0 CHG (battery charger), bit 1 OTG, bit 2 BUCK
+ * (CHGIN to SYS), bit 3 BOOST. Normal operation is CHG|BUCK (0x5); "inhibit
+ * charge" keeps the buck so the system runs from CHGIN while the battery is
+ * left alone (0x4, the vendor's MODE_4_BUCK_ON); the OTG VBUS regulator uses
+ * OTG|BOOST (0xA). The two users of the field are serialised by mode_lock,
+ * and the OTG regulator restores the charger state when VBUS goes off.
+ */
+static int max77705_write_charger_mode(struct max77705_charger_data *chg)
+{
+	unsigned int mode = MAX77705_BUCK_MASK;
+
+	if (!chg->inhibit_charge)
+		mode |= MAX77705_CHG_MASK;
+
+	return regmap_field_write(chg->rfield[MAX77705_MODE], mode);
+}
+
+static int max77705_set_charge_behaviour(struct max77705_charger_data *chg,
+					 enum power_supply_charge_behaviour behaviour)
+{
+	unsigned int mode;
+	int ret;
+
+	switch (behaviour) {
+	case POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO:
+	case POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE:
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	guard(mutex)(&chg->mode_lock);
+
+	chg->inhibit_charge = behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE;
+
+	/* While VBUS is sourced the charger is off anyway; apply it on VBUS off */
+	ret = regmap_field_read(chg->rfield[MAX77705_MODE], &mode);
+	if (ret)
+		return ret;
+	if (mode & MAX77705_OTG_MASK)
+		return 0;
+
+	return max77705_write_charger_mode(chg);
+}
 
 static irqreturn_t max77705_aicl_irq(int irq, void *irq_drv_data)
 {
@@ -209,6 +256,16 @@ static int max77705_get_status(struct max77705_charger_data *chg, int *val)
 	if (!chg_en) {
 		*val = POWER_SUPPLY_CHARGE_TYPE_NONE;
 		return 0;
+	}
+
+	/* charging inhibited on purpose while CHGIN powers the system */
+	if (chg->inhibit_charge) {
+		int online;
+
+		if (!max77705_get_online(regmap, &online) && online) {
+			*val = POWER_SUPPLY_STATUS_NOT_CHARGING;
+			return 0;
+		}
 	}
 
 	regmap_read(regmap, MAX77705_CHG_REG_DETAILS_01, &reg_data);
@@ -417,6 +474,11 @@ static int max77705_chg_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN:
 		val->intval = chg->bat_info->voltage_max_design_uv;
 		break;
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		val->intval = chg->inhibit_charge ?
+			POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE :
+			POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
+		break;
 	case POWER_SUPPLY_PROP_MODEL_NAME:
 		val->strval = max77705_charger_model;
 		break;
@@ -451,6 +513,9 @@ static int max77705_set_property(struct power_supply *psy,
 					   MAX77705_CURRENT_CHGIN_STEP,
 					   val->intval);
 		break;
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		err = max77705_set_charge_behaviour(chg, val->intval);
+		break;
 	default:
 		err = -EINVAL;
 	}
@@ -464,6 +529,7 @@ static int max77705_property_is_writeable(struct power_supply *psy,
 	switch (psp) {
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
 		return true;
 	default:
 		return false;
@@ -473,6 +539,8 @@ static int max77705_property_is_writeable(struct power_supply *psy,
 static const struct power_supply_desc max77705_charger_psy_desc = {
 	.name = "max77705-charger",
 	.type = POWER_SUPPLY_TYPE_USB,
+	.charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
+			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE),
 	.properties = max77705_charger_props,
 	.property_is_writeable = max77705_property_is_writeable,
 	.num_properties = ARRAY_SIZE(max77705_charger_props),
@@ -608,9 +676,28 @@ static const unsigned int max77705_otg_microamp[] = {
 	500000, 900000, 1200000, 1500000,
 };
 
+static int max77705_otg_enable(struct regulator_dev *rdev)
+{
+	struct max77705_charger_data *chg = rdev_get_drvdata(rdev);
+
+	guard(mutex)(&chg->mode_lock);
+
+	return regmap_field_write(chg->rfield[MAX77705_MODE], MAX77705_OTG_CTRL);
+}
+
+static int max77705_otg_disable(struct regulator_dev *rdev)
+{
+	struct max77705_charger_data *chg = rdev_get_drvdata(rdev);
+
+	guard(mutex)(&chg->mode_lock);
+
+	/* back to buck + charger, or buck only while charging is inhibited */
+	return max77705_write_charger_mode(chg);
+}
+
 static const struct regulator_ops max77705_otg_regulator_ops = {
-	.enable = regulator_enable_regmap,
-	.disable = regulator_disable_regmap,
+	.enable = max77705_otg_enable,
+	.disable = max77705_otg_disable,
 	.is_enabled = regulator_is_enabled_regmap,
 	.set_current_limit = regulator_set_current_limit_regmap,
 	.get_current_limit = regulator_get_current_limit_regmap,
@@ -685,6 +772,10 @@ static int max77705_charger_probe(struct i2c_client *i2c)
 			return dev_err_probe(dev, PTR_ERR(chg->rfield[i]),
 					     "cannot allocate regmap field\n");
 	}
+
+	ret = devm_mutex_init(dev, &chg->mode_lock);
+	if (ret)
+		return ret;
 
 	pscfg.fwnode = dev_fwnode(dev);
 	pscfg.drv_data = chg;

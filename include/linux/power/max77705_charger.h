@@ -188,6 +188,9 @@ struct max77705_charger_data {
 	struct workqueue_struct *wqueue;
 	struct work_struct	chgin_work;
 	struct power_supply	*psy_chg;
+	/* CHG_CNFG_00 MODE is shared by the charger switch and the OTG VBUS boost */
+	struct mutex		mode_lock;
+	bool			inhibit_charge;
 };
 
 #endif /* __MAX77705_CHARGER_H */
