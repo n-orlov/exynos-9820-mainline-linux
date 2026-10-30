@@ -12,6 +12,7 @@
 #include <linux/component.h>
 #include <linux/dma-mapping.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
 
@@ -199,8 +200,21 @@ static struct component_match *exynos9820_drm_match_add(struct device *dev)
 		struct device *p = NULL, *d;
 
 		while ((d = platform_find_device_by_driver(p, drv))) {
+			u32 id;
+
 			put_device(p);
-			component_match_add(dev, &match, component_compare_dev, d);
+			/*
+			 * platform_find_device_by_driver() matches by compatible,
+			 * not by binding: a DECON that the decons mask leaves to
+			 * the bootloader never registers a component, and listing
+			 * it here would keep the master waiting for ever.
+			 */
+			if (!of_property_read_u32(d->of_node, "samsung,decon-id", &id) &&
+			    !(exynos9820_drm_decon_mask & BIT(id)))
+				dev_info(dev, "%s left out (decons=%#x)\n", dev_name(d),
+					 exynos9820_drm_decon_mask);
+			else
+				component_match_add(dev, &match, component_compare_dev, d);
 			p = d;
 		}
 		put_device(p);
