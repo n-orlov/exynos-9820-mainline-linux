@@ -451,8 +451,17 @@ static void dwc3_ref_clk_period(struct dwc3 *dwc)
 
 	/*
 	 * The documented 240MHz constant is scaled by 2 to get PLS1 as well.
+	 *
+	 * The 240 MHz frame timer must run ahead of the ref_clk SOF/ITP
+	 * timer, not behind it or level with it: on the Exynos 9820's
+	 * DWC_usb31 1.70a (ref_clk 66.67 MHz, 240/f = 3.6) the truncated
+	 * value 3 (with PLS1) hangs the host controller (HCE) within seconds
+	 * of a hub being attached, and at 40 MHz the exact value 6 shortens
+	 * every microframe by 1/128 (8062 instead of 8000 microframes per
+	 * second). floor(240/f) + 1 keeps both exact: 8000/s, no hang. The
+	 * vendor kernel programs 10 unconditionally.
 	 */
-	decr = 480000000 / rate;
+	decr = 2 * (240000000 / rate + 1);
 
 	reg = dwc3_readl(dwc, DWC3_GFLADJ);
 	FIELD_MODIFY(DWC3_GFLADJ_REFCLK_FLADJ_MASK, &reg, fladj);
