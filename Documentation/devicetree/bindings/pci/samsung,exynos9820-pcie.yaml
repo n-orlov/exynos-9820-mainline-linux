@@ -1,0 +1,128 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/pci/samsung,exynos9820-pcie.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Samsung Exynos 9820 PCIe host controller
+
+maintainers:
+  - Nikolai Orlov <nikolaiorl@gmail.com>
+
+description:
+  The PCIe GEN2 controller of the Exynos 9820 SoC (FSYS1 block) is a Synopsys
+  DesignWare PCIe root complex wrapped in Samsung's ELBI glue, with an
+  integrated Samsung PMA/PCS PHY. The PHY reset lines are ELBI registers, so
+  the PHY is programmed by the host controller driver.
+
+allOf:
+  - $ref: /schemas/pci/snps,dw-pcie.yaml#
+
+properties:
+  compatible:
+    const: samsung,exynos9820-pcie
+
+  reg:
+    items:
+      - description: ELBI (Samsung glue) registers
+      - description: DesignWare DBI registers
+      - description: Configuration space window
+      - description: PHY PMA registers
+      - description: PHY PCS registers
+
+  reg-names:
+    items:
+      - const: elbi
+      - const: dbi
+      - const: config
+      - const: pma
+      - const: pcs
+
+  interrupts:
+    maxItems: 1
+    description: Combined controller interrupt (INTx pulses, link events)
+
+  clocks:
+    maxItems: 8
+
+  clock-names:
+    items:
+      - const: dbi
+      - const: mstr
+      - const: slv
+      - const: sub_ctrl
+      - const: pipe_apb
+      - const: phy_apb
+      - const: ref
+      - const: ia
+
+  samsung,pmu-syscon:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: PMU system controller (PHY isolation control)
+
+  samsung,sysreg:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: FSYS1 SYSREG (PCS/lane enables and AXI shareability)
+
+  reset-gpios:
+    maxItems: 1
+    description: PERST# to the endpoint
+
+  vpcie3v3-supply:
+    description: Endpoint power, e.g. the WL_REG_ON line of a Wi-Fi module
+
+  num-lanes:
+    const: 1
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - interrupts
+  - clocks
+  - clock-names
+  - samsung,pmu-syscon
+  - samsung,sysreg
+  - reset-gpios
+  - interrupt-map
+  - interrupt-map-mask
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/clock/exynos9820.h>
+    #include <dt-bindings/gpio/gpio.h>
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+
+    pcie@13ed0000 {
+        compatible = "samsung,exynos9820-pcie";
+        reg = <0x13ed0000 0x1000>, <0x13f00000 0x1000>, <0x14ffe000 0x2000>,
+              <0x13ef0000 0x1000>, <0x13ee0000 0x1fc>;
+        reg-names = "elbi", "dbi", "config", "pma", "pcs";
+        interrupts = <GIC_SPI 253 IRQ_TYPE_LEVEL_HIGH>;
+        clocks = <&cmu_fsys1 CLK_GOUT_FSYS1_PCIE_GEN2_DBI_ACLK>,
+                 <&cmu_fsys1 CLK_GOUT_FSYS1_PCIE_GEN2_MSTR_ACLK>,
+                 <&cmu_fsys1 CLK_GOUT_FSYS1_PCIE_GEN2_SLV_ACLK>,
+                 <&cmu_fsys1 CLK_GOUT_FSYS1_PCIE_GEN2_PCIE_SUB_CTRL_INST_0_I_DRIVER_APB_CLK>,
+                 <&cmu_fsys1 CLK_GOUT_FSYS1_PCIE_GEN2_PIPE2_DIGITAL_X1_WRAP_INST_0_I_APB_PCLK_SCL>,
+                 <&cmu_fsys1 CLK_GOUT_FSYS1_PCIE_GEN2_IEEE1500_WRAPPER_FOR_PCIEG2_PHY_X1_INST_0_I_SCL_APB_PCLK>,
+                 <&cmu_fsys1 CLK_GOUT_FSYS1_PCIE_GEN2_PHY_REFCLK_IN>,
+                 <&cmu_fsys1 CLK_GOUT_FSYS1_PCIE_IA_GEN2_I_CLK>;
+        clock-names = "dbi", "mstr", "slv", "sub_ctrl", "pipe_apb", "phy_apb", "ref", "ia";
+        samsung,pmu-syscon = <&pmu_system_controller>;
+        samsung,sysreg = <&sysreg_fsys1>;
+        reset-gpios = <&gpf2 2 GPIO_ACTIVE_LOW>;
+        vpcie3v3-supply = <&wlan_en>;
+        #address-cells = <3>;
+        #size-cells = <2>;
+        device_type = "pci";
+        bus-range = <0x0 0x1>;
+        ranges = <0x82000000 0x0 0x14000000 0x14000000 0x0 0xff0000>;
+        num-lanes = <1>;
+        max-link-speed = <2>;
+        #interrupt-cells = <1>;
+        interrupt-map-mask = <0 0 0 0>;
+        interrupt-map = <0 0 0 0 &gic GIC_SPI 253 IRQ_TYPE_LEVEL_HIGH>;
+        dma-coherent;
+    };
