@@ -215,6 +215,7 @@ static const struct brcmf_firmware_mapping brcmf_pcie_fwnames[] = {
 						 BRCMF_PCIE_64_MB_INT_D2H7_DB0 | \
 						 BRCMF_PCIE_64_MB_INT_D2H7_DB1)
 
+#define BRCMF_PCIE_SHARED_VERSION_6		6
 #define BRCMF_PCIE_SHARED_VERSION_7		7
 #define BRCMF_PCIE_MIN_SHARED_VERSION		5
 #define BRCMF_PCIE_MAX_SHARED_VERSION		BRCMF_PCIE_SHARED_VERSION_7
@@ -237,6 +238,14 @@ static const struct brcmf_firmware_mapping brcmf_pcie_fwnames[] = {
 #define BRCMF_SHARED_DMA_SCRATCH_ADDR_OFFSET	56
 #define BRCMF_SHARED_DMA_RINGUPD_LEN_OFFSET	64
 #define BRCMF_SHARED_DMA_RINGUPD_ADDR_OFFSET	68
+#define BRCMF_SHARED_HOST_CAP_OFFSET		84
+
+/* host_cap bits (pciedev_shared_t::host_cap), read by the firmware at host ready */
+#define BRCMF_HOSTCAP_PCIEAPI_VERSION_MASK	0x000000FF
+#define BRCMF_HOSTCAP_H2D_ENABLE_HOSTRDY	0x00000400
+#define BRCMF_HOSTCAP_DS_NO_OOB_DW		0x00001000
+#define BRCMF_HOSTCAP_DS_INBAND_DW		0x00002000
+#define BRCMF_HOSTCAP_UR_FW_NO_TRAP		0x00800000
 
 #define BRCMF_RING_H2D_RING_COUNT_OFFSET	0
 #define BRCMF_RING_D2H_RING_COUNT_OFFSET	1
@@ -1661,6 +1670,29 @@ brcmf_pcie_init_share_ram_info(struct brcmf_pciedev_info *devinfo,
 
 	addr = sharedram_addr + BRCMF_SHARED_RING_INFO_ADDR_OFFSET;
 	shared->ring_info_addr = brcmf_pcie_read_tcm32(devinfo, addr);
+
+	/*
+	 * Tell the firmware what the host supports, as the vendor driver does
+	 * for every firmware since shared version 6. Without it the firmware
+	 * falls back to its default power-state handshake (out-of-band
+	 * DEVICE_WAKE) and, on boards without that pin, never starts the data
+	 * path: the BCM4375 consumed every posted rx buffer and received
+	 * frames, but never wrote an rx or tx completion. Deep sleep is left
+	 * disabled altogether (no out-of-band and no in-band device wake).
+	 * Limited to the BCM4375 until other version-6/7 firmware (the Apple
+	 * BCM4377/4378/4387) has been tested with it.
+	 */
+	if (shared->version >= BRCMF_PCIE_SHARED_VERSION_6 &&
+	    devinfo->ci->chip == BRCM_CC_4375_CHIP_ID) {
+		u32 host_cap = shared->version | BRCMF_HOSTCAP_DS_NO_OOB_DW |
+			       BRCMF_HOSTCAP_UR_FW_NO_TRAP;
+
+		if (shared->flags & BRCMF_PCIE_SHARED_HOSTRDY_DB1)
+			host_cap |= BRCMF_HOSTCAP_H2D_ENABLE_HOSTRDY;
+		addr = sharedram_addr + BRCMF_SHARED_HOST_CAP_OFFSET;
+		brcmf_pcie_write_tcm32(devinfo, addr, host_cap);
+		brcmf_dbg(PCIE, "host_cap 0x%08x\n", host_cap);
+	}
 
 	brcmf_dbg(PCIE, "max rx buf post %d, rx dataoffset %d\n",
 		  shared->max_rxbufpost, shared->rx_dataoffset);
