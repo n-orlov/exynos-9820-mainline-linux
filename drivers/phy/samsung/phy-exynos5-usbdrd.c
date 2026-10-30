@@ -506,6 +506,7 @@ struct exynos5_usbdrd_phy_drvdata {
 	const struct exynos5_usbdrd_phy_config *phy_cfg;
 	const struct exynos5_usbdrd_phy_tuning **phy_tunes;
 	const struct phy_ops *phy_ops;
+	typec_switch_set_fn_t orien_sw_set;
 	const char * const *clk_names;
 	int n_clks;
 	const char * const *core_clk_names;
@@ -1908,6 +1909,22 @@ static int exynos5_usbdrd_orien_sw_set(struct typec_switch_dev *sw,
 	return 0;
 }
 
+/*
+ * Exynos 9820: the orientation only selects the combo PHY lanes (DP now, USB3
+ * later). The UTMI VBUS/BVALID forcing of exynos5_usbdrd_orien_sw_set() is
+ * not wanted here: dwc3 runs from the role switch and the gadget's VBUS
+ * sensing works as is.
+ */
+static int exynos9820_usbdrd_orien_sw_set(struct typec_switch_dev *sw,
+					  enum typec_orientation orientation)
+{
+	struct exynos5_usbdrd_phy *phy_drd = typec_switch_get_drvdata(sw);
+
+	guard(mutex)(&phy_drd->phy_mutex);
+	phy_drd->orientation = orientation;
+	return 0;
+}
+
 static void exynos5_usbdrd_orien_switch_unregister(void *data)
 {
 	struct exynos5_usbdrd_phy *phy_drd = data;
@@ -1927,7 +1944,8 @@ static int exynos5_usbdrd_setup_notifiers(struct exynos5_usbdrd_phy *phy_drd)
 
 		sw_desc.drvdata = phy_drd;
 		sw_desc.fwnode = dev_fwnode(phy_drd->dev);
-		sw_desc.set = exynos5_usbdrd_orien_sw_set;
+		sw_desc.set = phy_drd->drv_data->orien_sw_set ?:
+			      exynos5_usbdrd_orien_sw_set;
 
 		phy_drd->sw = typec_switch_register(phy_drd->dev, &sw_desc);
 		if (IS_ERR(phy_drd->sw))
@@ -2437,6 +2455,7 @@ static const char * const exynos9820_clk_names[] = {
 static const struct exynos5_usbdrd_phy_drvdata exynos9820_usbdrd_phy = {
 	.phy_cfg		= phy_cfg_exynos9820,
 	.phy_ops		= &exynos9820_usbdrd_phy_ops,
+	.orien_sw_set		= exynos9820_usbdrd_orien_sw_set,
 	.phy_tunes		= exynos990_tunes,
 	.pmu_offset_usbdrd0_phy	= EXYNOS990_PHY_CTRL_USB20,
 	.pmu_offset_usbdrd0_phy_ss = EXYNOS9820_PHY_CTRL_USBDP,
