@@ -17,6 +17,8 @@
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
+#include <linux/regulator/driver.h>
+#include <linux/regulator/of_regulator.h>
 
 static const char *max77705_charger_model		= "max77705";
 static const char *max77705_charger_manufacturer	= "Maxim Integrated";
@@ -596,6 +598,57 @@ err:
 
 }
 
+/*
+ * VBUS source for the USB-C port: the charger's reverse boost ("OTG" mode of
+ * CHG_CNFG_00) with the OTG_ILIM current limit of CHG_CNFG_02. Consumed by
+ * the Type-C port driver through a "vbus" regulator supply; the DT child
+ * node "usb-otg-vbus-regulator" holds the constraints.
+ */
+static const unsigned int max77705_otg_microamp[] = {
+	500000, 900000, 1200000, 1500000,
+};
+
+static const struct regulator_ops max77705_otg_regulator_ops = {
+	.enable = regulator_enable_regmap,
+	.disable = regulator_disable_regmap,
+	.is_enabled = regulator_is_enabled_regmap,
+	.set_current_limit = regulator_set_current_limit_regmap,
+	.get_current_limit = regulator_get_current_limit_regmap,
+};
+
+static const struct regulator_desc max77705_otg_desc = {
+	.name = "max77705-usb-otg-vbus",
+	.of_match = of_match_ptr("usb-otg-vbus-regulator"),
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.ops = &max77705_otg_regulator_ops,
+	.enable_reg = MAX77705_CHG_REG_CNFG_00,
+	.enable_mask = MAX77705_CHG_MASK | MAX77705_OTG_MASK |
+		       MAX77705_BUCK_MASK | MAX77705_BOOST_MASK,
+	.enable_val = MAX77705_OTG_CTRL,
+	.disable_val = MAX77705_CHG_MASK | MAX77705_BUCK_MASK,
+	.csel_reg = MAX77705_CHG_REG_CNFG_02,
+	.csel_mask = GENMASK(7, 6),
+	.curr_table = max77705_otg_microamp,
+	.n_current_limits = ARRAY_SIZE(max77705_otg_microamp),
+};
+
+static int max77705_register_otg_regulator(struct max77705_charger_data *chg)
+{
+	struct regulator_config cfg = {
+		.dev = chg->dev,
+		.regmap = chg->regmap,
+		.driver_data = chg,
+	};
+	struct regulator_dev *rdev;
+
+	rdev = devm_regulator_register(chg->dev, &max77705_otg_desc, &cfg);
+	if (IS_ERR(rdev))
+		return dev_err_probe(chg->dev, PTR_ERR(rdev),
+				     "failed to register the OTG VBUS regulator\n");
+	return 0;
+}
+
 static int max77705_charger_probe(struct i2c_client *i2c)
 {
 	struct power_supply_config pscfg = {};
@@ -675,6 +728,10 @@ static int max77705_charger_probe(struct i2c_client *i2c)
 	ret = max77705_charger_enable(chg);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to enable charge\n");
+
+	ret = max77705_register_otg_regulator(chg);
+	if (ret)
+		return ret;
 
 	return devm_add_action_or_reset(dev, max77705_charger_disable, chg);
 }
