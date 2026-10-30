@@ -90,6 +90,7 @@ static const struct mfd_cell s2mps15_devs[] = {
 
 static const struct mfd_cell s2mps19_devs[] = {
 	MFD_CELL_NAME("s2mps19-regulator"),
+	MFD_CELL_NAME("s2mps19-rtc"),
 };
 
 static const struct mfd_cell s2mpa01_devs[] = {
