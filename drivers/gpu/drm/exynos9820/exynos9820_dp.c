@@ -7,8 +7,10 @@
  *
  * The PHY is the DP half of the USB/DP combo PHY (phy-exynos5-usbdrd.c,
  * cell 1 of the exynos9820 variant). HPD, orientation and the pin assignment
- * come from the Type-C side; until a MAX77705 Type-C port driver exists they
- * are written through sysfs by a userspace helper that drives the CCIC.
+ * come from the Type-C side: the bridge is a Type-C orientation switch and
+ * mode switch ("mux") of the USB-C connector, fed by the port driver and the
+ * DisplayPort alternate mode driver (typec_displayport). The sysfs knobs stay
+ * for bring-up without a port driver.
  *
  * Register sequences follow the vendor driver (dpu20/cal_9820/displayport_reg.c,
  * LineageOS android_kernel_samsung_exynos9820) and Google's GPL exynos_drm_dp.c
@@ -29,6 +31,8 @@
 #include <linux/phy/phy-dp.h>
 #include <linux/platform_device.h>
 #include <linux/usb/typec.h>
+#include <linux/usb/typec_dp.h>
+#include <linux/usb/typec_mux.h>
 #include <linux/workqueue.h>
 
 #include <drm/display/drm_dp_helper.h>
@@ -74,13 +78,16 @@ struct exynos9820_dp {
 
 	struct drm_bridge bridge;
 	struct drm_dp_aux aux;
+	struct typec_switch_dev *typec_sw;
+	struct typec_mux_dev *typec_mux;
 
 	struct mutex lock;		/* hardware and the state below */
 	struct work_struct hpd_work;
 
-	/* requested through sysfs */
+	/* requested through the Type-C switches or sysfs */
 	bool hpd_req;
-	int orientation_override;	/* -1 auto (GPIO), 0 normal, 1 reverse */
+	int orientation_override;	/* -1 auto (switch, then GPIO), 0 normal, 1 reverse */
+	enum typec_orientation typec_orientation;	/* from the orientation switch */
 	char pin;			/* 'A'..'F' */
 
 	/* current state */
@@ -149,6 +156,15 @@ static enum typec_orientation dp_get_orientation(struct exynos9820_dp *dp)
 	if (dp->orientation_override >= 0)
 		return dp->orientation_override ? TYPEC_ORIENTATION_REVERSE :
 						  TYPEC_ORIENTATION_NORMAL;
+	/*
+	 * "Normal" in this driver (lane map, SBU switch polarity) is the
+	 * vendor's dp_sw_sel = 1, which the CCIC asserts for CC2, i.e. the
+	 * Type-C "reverse" orientation. Verified on the S10: CC2 active, the
+	 * usb_con_sel GPIO high, DP trained with the "normal" lane map.
+	 */
+	if (dp->typec_orientation != TYPEC_ORIENTATION_NONE)
+		return dp->typec_orientation == TYPEC_ORIENTATION_REVERSE ?
+		       TYPEC_ORIENTATION_NORMAL : TYPEC_ORIENTATION_REVERSE;
 	/*
 	 * The CCIC drives this line with the CC orientation. The vendor's
 	 * dp_sw_sel = !gpio: 1 means DP on PHY lanes 0-1 ("normal" here).
@@ -708,12 +724,12 @@ static void dp_video_stop(struct exynos9820_dp *dp)
 }
 
 /* ---------------------------------------------------------------------------
- * Hot plug (from sysfs until a Type-C port driver feeds it)
+ * Hot plug: from the Type-C mode switch (the DisplayPort alternate mode
+ * driver), or from sysfs for bring-up
  */
 
-static void dp_hpd_work(struct work_struct *work)
+static void dp_hpd_update(struct exynos9820_dp *dp)
 {
-	struct exynos9820_dp *dp = container_of(work, struct exynos9820_dp, hpd_work);
 	enum drm_connector_status status;
 	int ret;
 
@@ -741,6 +757,102 @@ static void dp_hpd_work(struct work_struct *work)
 		status = dp->status;
 	}
 	drm_bridge_hpd_notify(&dp->bridge, status);
+}
+
+static void dp_hpd_work(struct work_struct *work)
+{
+	struct exynos9820_dp *dp = container_of(work, struct exynos9820_dp, hpd_work);
+
+	dp_hpd_update(dp);
+}
+
+/* ---------------------------------------------------------------------------
+ * Type-C: orientation switch and mode switch of the USB-C connector
+ */
+
+static int dp_typec_sw_set(struct typec_switch_dev *sw, enum typec_orientation orientation)
+{
+	struct exynos9820_dp *dp = typec_switch_get_drvdata(sw);
+
+	guard(mutex)(&dp->lock);
+	dp->typec_orientation = orientation;
+	return 0;
+}
+
+/*
+ * The DisplayPort alternate mode driver reports the negotiated pin assignment
+ * as the mux state, with the Status Update / Attention VDO (HPD) as its data,
+ * and the safe/USB state when the mode is left. Synchronous: the link is up
+ * (or down) when this returns, so the connector's detect() agrees with the
+ * OOB hotplug event that follows.
+ */
+static int dp_typec_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *state)
+{
+	struct exynos9820_dp *dp = typec_mux_get_drvdata(mux);
+	struct typec_displayport_data *data = state->data;
+	bool hpd = false;
+	char pin = 0;
+
+	if (state->alt && state->alt->svid == USB_TYPEC_DP_SID &&
+	    state->mode >= TYPEC_DP_STATE_A && state->mode <= TYPEC_DP_STATE_F) {
+		pin = 'A' + (state->mode - TYPEC_DP_STATE_A);
+		hpd = data && (data->status & DP_STATUS_HPD_STATE);
+	}
+
+	scoped_guard(mutex, &dp->lock) {
+		if (pin && pin != dp->pin && dp->powered) {
+			/* a new lane configuration needs a fresh PHY bring-up */
+			dp_power_off(dp);
+			dp->status = connector_status_disconnected;
+		}
+		if (pin)
+			dp->pin = pin;
+		dp->hpd_req = hpd;
+		dev_dbg(dp->dev, "typec mux: mode %lu pin %c hpd %d\n", state->mode,
+			pin ?: '-', hpd);
+	}
+	dp_hpd_update(dp);
+	return 0;
+}
+
+static void dp_typec_unregister(void *data)
+{
+	struct exynos9820_dp *dp = data;
+
+	typec_mux_unregister(dp->typec_mux);
+	typec_switch_unregister(dp->typec_sw);
+}
+
+static int dp_typec_register(struct exynos9820_dp *dp)
+{
+	struct typec_switch_desc sw_desc = {
+		.fwnode = dev_fwnode(dp->dev),
+		.drvdata = dp,
+		.set = dp_typec_sw_set,
+	};
+	struct typec_mux_desc mux_desc = {
+		.fwnode = dev_fwnode(dp->dev),
+		.drvdata = dp,
+		.set = dp_typec_mux_set,
+	};
+
+	if (!IS_ENABLED(CONFIG_TYPEC))
+		return 0;
+
+	if (device_property_present(dp->dev, "orientation-switch")) {
+		dp->typec_sw = typec_switch_register(dp->dev, &sw_desc);
+		if (IS_ERR(dp->typec_sw))
+			return dev_err_probe(dp->dev, PTR_ERR(dp->typec_sw),
+					     "orientation switch\n");
+	}
+	if (device_property_present(dp->dev, "mode-switch")) {
+		dp->typec_mux = typec_mux_register(dp->dev, &mux_desc);
+		if (IS_ERR(dp->typec_mux)) {
+			typec_switch_unregister(dp->typec_sw);
+			return dev_err_probe(dp->dev, PTR_ERR(dp->typec_mux), "mode switch\n");
+		}
+	}
+	return devm_add_action_or_reset(dp->dev, dp_typec_unregister, dp);
 }
 
 /* ---------------------------------------------------------------------------
@@ -870,7 +982,7 @@ static const struct drm_bridge_funcs dp_bridge_funcs = {
 };
 
 /* ---------------------------------------------------------------------------
- * sysfs: the Type-C side, written by userspace for now, plus bring-up knobs
+ * sysfs: the Type-C side for bring-up without a port driver, plus test knobs
  */
 
 static ssize_t hpd_show(struct device *dev, struct device_attribute *attr, char *buf)
@@ -1026,6 +1138,7 @@ static int exynos9820_dp_probe(struct platform_device *pdev)
 	dp->dev = dev;
 	dp->status = connector_status_disconnected;
 	dp->orientation_override = -1;
+	dp->typec_orientation = TYPEC_ORIENTATION_NONE;
 	dp->pin = 'D';
 	ret = devm_mutex_init(dev, &dp->lock);
 	if (ret)
@@ -1072,6 +1185,10 @@ static int exynos9820_dp_probe(struct platform_device *pdev)
 	dp->aux.dev = dev;
 	dp->aux.transfer = dp_aux_transfer;
 	drm_dp_aux_init(&dp->aux);
+
+	ret = dp_typec_register(dp);
+	if (ret)
+		goto err_clk;
 
 	dp->bridge.ops = DRM_BRIDGE_OP_DETECT | DRM_BRIDGE_OP_EDID | DRM_BRIDGE_OP_HPD;
 	dp->bridge.type = DRM_MODE_CONNECTOR_DisplayPort;

@@ -16,6 +16,7 @@ config DRM_EXYNOS9820
 config DRM_EXYNOS9820_DP
 	tristate "Samsung Exynos 9820 DisplayPort link controller"
 	depends on DRM_EXYNOS9820
+	depends on TYPEC || !TYPEC
 	select DRM_BRIDGE_CONNECTOR
 	select DRM_DISPLAY_DP_HELPER
 	select DRM_DISPLAY_HELPER
@@ -26,4 +27,5 @@ config DRM_EXYNOS9820_DP
 	  9820 (USB-C DisplayPort alternate mode through the USB/DP combo PHY):
 	  AUX channel, software link training and the SST1 video stream fed
 	  by the DPU's DECON_T. The Type-C side (HPD, orientation and the
-	  pin assignment) is provided by a Type-C port driver, or by sysfs.
+	  pin assignment) comes from the USB-C connector's orientation and
+	  mode switches, which this bridge provides, or from sysfs.
