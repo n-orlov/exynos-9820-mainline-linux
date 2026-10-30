@@ -41,6 +41,10 @@ static unsigned int bl_bits = 8;
 module_param(bl_bits, uint, 0444);
 MODULE_PARM_DESC(bl_bits, "WRDISBV width: 8 (one byte) or 10/16 (two bytes), default 8");
 
+static bool bl_readback = true;
+module_param(bl_readback, bool, 0644);
+MODULE_PARM_DESC(bl_readback, "read RDDISBV/RDDPM back after every brightness write and log them (default on)");
+
 struct s6e3ha9 {
 	struct drm_panel panel;
 	struct mipi_dsi_device *dsi;
@@ -129,7 +133,27 @@ static int s6e3ha9_set_brightness(struct s6e3ha9 *priv, unsigned int level)
 		mipi_dsi_dcs_write_buffer_multi(&ctx, buf, sizeof(buf));
 	} else
 		mipi_dsi_dcs_set_display_brightness_multi(&ctx, level);
-	return ctx.accum_err;
+	if (ctx.accum_err)
+		return ctx.accum_err;
+
+	/*
+	 * The vendor never uses WRDISBV on this DDIC (it writes gamma/AOR/ELVSS
+	 * tables), so read the value back (RDDISBV) and the power mode: the
+	 * only evidence short of a human looking at the panel.
+	 */
+	if (bl_readback) {
+		u8 rd[2] = {}, pm = 0;
+		int n, m;
+
+		n = mipi_dsi_dcs_read(priv->dsi, MIPI_DCS_GET_DISPLAY_BRIGHTNESS, rd,
+				      bl_bits > 8 ? 2 : 1);
+		m = mipi_dsi_dcs_get_power_mode(priv->dsi, &pm);
+		dev_info(&priv->dsi->dev, "WRDISBV %u: RDDISBV %s%u (%d byte(s)), RDDPM %s0x%02x\n",
+			 level, n < 0 ? "error " : "",
+			 n < 0 ? -n : (bl_bits > 8 ? (rd[0] << 8 | rd[1]) : rd[0]), n,
+			 m < 0 ? "error " : "", m < 0 ? -m : pm);
+	}
+	return 0;
 }
 
 static int s6e3ha9_bl_update_status(struct backlight_device *bl)

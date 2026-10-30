@@ -292,6 +292,16 @@ static ssize_t dsim_host_transfer(struct mipi_dsi_host *host, const struct mipi_
 out:
 	err = dsim_read(d, DSIM_INTSRC) & (DSIM_INT_ABNORMAL_CMD_ST | DSIM_INT_LPRX_TOUT |
 					    DSIM_INT_BTA_TOUT | DSIM_INT_ERR_RX_ECC | DSIM_INT_RX_CRC);
+	/*
+	 * S-Boot's BTA timeout (TIMEOUT.BTA_TOUT) is shorter than the panel's
+	 * turnaround: every read latches BTA_TOUT although the response arrives
+	 * complete (seen on the S10: RDDISBV/RDDPM read back fine, bit 20 set).
+	 * Once the data is in, the bit is noise.
+	 */
+	if (msg->rx_len && ret >= 0 && (err & DSIM_INT_BTA_TOUT)) {
+		dsim_write(d, DSIM_INTSRC, DSIM_INT_BTA_TOUT);
+		err &= ~DSIM_INT_BTA_TOUT;
+	}
 	if (err) {
 		d->tx_errors++;
 		dev_warn_ratelimited(d->dev, "transfer type %#x: INTSRC errors %#x (CMD_STATUS %#x)\n",
