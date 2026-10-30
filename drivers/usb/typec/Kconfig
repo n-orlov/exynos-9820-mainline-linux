@@ -110,6 +110,22 @@ config TYPEC_WUSB3801
 	  If you choose to build this driver as a dynamically linked module, the
 	  module will be called wusb3801.ko.
 
+config TYPEC_MAX77705
+	tristate "Maxim MAX77705 USB Type-C port controller driver"
+	depends on MFD_MAX77705
+	depends on USB_ROLE_SWITCH
+	select REGMAP_I2C
+	help
+	  Say Y or M here to support the USB Type-C/PD block ("CCIC") of the
+	  Maxim MAX77705 companion PMIC, found in Samsung Galaxy S10 phones.
+	  The port's own firmware does Type-C and PD; this driver follows its
+	  status registers and opcode mailbox for the port and partner state,
+	  the USB role switch, VBUS, the PD contract and the DisplayPort
+	  alternate mode.
+
+	  If you choose to build this driver as a dynamically linked module, the
+	  module will be called max77705-usbc.ko.
+
 source "drivers/usb/typec/mux/Kconfig"
 
 source "drivers/usb/typec/altmodes/Kconfig"
