@@ -323,7 +323,7 @@ static int s6sy761_power_on(struct s6sy761_data *sdata)
 {
 	u8 buffer[S6SY761_EVENT_SIZE];
 	u8 event;
-	int ret;
+	int retries, ret;
 
 	ret = regulator_bulk_enable(ARRAY_SIZE(sdata->regulators),
 				    sdata->regulators);
@@ -332,21 +332,31 @@ static int s6sy761_power_on(struct s6sy761_data *sdata)
 
 	msleep(140);
 
-	/* double check whether the touch is functional */
-	ret = i2c_smbus_read_i2c_block_data(sdata->client,
-					    S6SY761_READ_ONE_EVENT,
-					    S6SY761_EVENT_SIZE,
-					    buffer);
-	if (ret < 0)
-		return ret;
+	/*
+	 * Wait for the "boot complete" event. It is only informational: after
+	 * a warm reboot the supplies were never off, the controller has been
+	 * running for ages and the event was consumed long ago, so give it a
+	 * few tries and then let the boot status register decide.
+	 */
+	for (retries = 0; retries < 10; retries++) {
+		ret = i2c_smbus_read_i2c_block_data(sdata->client,
+						    S6SY761_READ_ONE_EVENT,
+						    S6SY761_EVENT_SIZE,
+						    buffer);
+		if (ret < 0)
+			return ret;
 
-	event = (buffer[0] >> 2) & 0xf;
+		event = (buffer[0] >> 2) & 0xf;
+		if ((event == S6SY761_EVENT_INFO ||
+		     event == S6SY761_EVENT_VENDOR_INFO) &&
+		    buffer[1] == S6SY761_INFO_BOOT_COMPLETE)
+			break;
 
-	if ((event != S6SY761_EVENT_INFO &&
-	     event != S6SY761_EVENT_VENDOR_INFO) ||
-	    buffer[1] != S6SY761_INFO_BOOT_COMPLETE) {
-		return -ENODEV;
+		msleep(20);
 	}
+	if (retries == 10)
+		dev_dbg(&sdata->client->dev,
+			"no boot complete event, checking the boot status\n");
 
 	ret = i2c_smbus_read_byte_data(sdata->client, S6SY761_BOOT_STATUS);
 	if (ret < 0)
