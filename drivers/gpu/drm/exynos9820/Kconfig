@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: GPL-2.0
+config DRM_EXYNOS9820
+	tristate "DRM support for the Samsung Exynos 9820 DPU"
+	depends on DRM && OF && COMMON_CLK
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	select DRM_CLIENT_SELECTION
+	select DRM_GEM_DMA_HELPER
+	select DRM_KMS_HELPER
+	select MFD_SYSCON
+	help
+	  DRM/KMS driver for the display unit of the Samsung Exynos 9820: the
+	  DECON_T display controller and the DPP/IDMA channels, feeding the
+	  DisplayPort link controller. The panel path (DECON_F, DSIM) is not
+	  handled.
+
+config DRM_EXYNOS9820_DP
+	tristate "Samsung Exynos 9820 DisplayPort link controller"
+	depends on DRM_EXYNOS9820
+	select DRM_BRIDGE_CONNECTOR
+	select DRM_DISPLAY_DP_HELPER
+	select DRM_DISPLAY_HELPER
+	select GENERIC_PHY
+	default DRM_EXYNOS9820
+	help
+	  DRM bridge driver for the DisplayPort link controller of the Exynos
+	  9820 (USB-C DisplayPort alternate mode through the USB/DP combo PHY):
+	  AUX channel, software link training and the SST1 video stream fed
+	  by the DPU's DECON_T. The Type-C side (HPD, orientation and the
+	  pin assignment) is provided by a Type-C port driver, or by sysfs.

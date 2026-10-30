@@ -1,0 +1,121 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * Samsung Exynos 9820 DPU DRM driver: DECON_T CRTC + DPP/IDMA planes feeding
+ * the DisplayPort bridge.
+ */
+#ifndef __EXYNOS9820_DRM_H__
+#define __EXYNOS9820_DRM_H__
+
+#include <linux/mutex.h>
+#include <linux/types.h>
+#include <linux/workqueue.h>
+
+#include <drm/drm_crtc.h>
+#include <drm/drm_device.h>
+#include <drm/drm_encoder.h>
+#include <drm/drm_plane.h>
+
+#define EXYNOS9820_MAX_DPPS	6
+#define EXYNOS9820_NUM_WINDOWS	6
+
+struct device;
+struct drm_bridge;
+struct regmap;
+struct clk;
+struct clk_bulk_data;
+struct platform_driver;
+
+struct exynos9820_decon;
+struct exynos9820_dpp;
+
+/* DRM objects are allocated by the DRM device; they point back to the hardware */
+struct exynos9820_crtc {
+	struct drm_crtc base;
+	struct drm_encoder encoder;
+	struct exynos9820_decon *decon;
+};
+
+struct exynos9820_plane {
+	struct drm_plane base;
+	struct exynos9820_dpp *dpp;
+};
+
+/* what the channel currently scans out; replayed after a channel reset */
+struct exynos9820_dpp_cfg {
+	dma_addr_t addr;
+	u32 fourcc;
+	unsigned int src_x, src_y, stride_px, lines;
+	unsigned int dst_x, dst_y, w, h;
+};
+
+struct exynos9820_dpp {
+	struct device *dev;
+	void __iomem *regs;		/* DPP */
+	void __iomem *dma_regs;		/* IDMA */
+	unsigned int channel;		/* DECON channel index (WIN_CHMAP) */
+	unsigned int win;		/* DECON window, assigned by the CRTC */
+	struct clk_bulk_data *clks;
+	int nclks;
+	struct exynos9820_plane *plane;
+	struct exynos9820_decon *decon;
+	bool enabled;			/* window enabled, channel programmed */
+	struct exynos9820_dpp_cfg cfg;
+};
+
+struct exynos9820_decon {
+	struct device *dev;
+	void __iomem *regs;		/* this instance */
+	void __iomem *win_regs;		/* DECON0: the shared window pool + DP connection */
+	struct regmap *sysreg;
+	struct clk *aclk;
+	unsigned int id;
+	struct exynos9820_crtc *crtc;
+	struct drm_encoder *encoder;
+	struct drm_bridge *bridge;
+	bool running;
+	bool colormap_on;
+	unsigned int width, height;
+	struct mutex hw_lock;		/* commit (begin..flush, enable, disable) vs the stall work */
+	struct delayed_work stall_work;
+	unsigned long last_frame_start;	/* jiffies */
+	unsigned int restarts;
+	struct exynos9820_dpp *planes[EXYNOS9820_MAX_DPPS];
+	unsigned int num_planes;
+};
+
+struct exynos9820_drm {
+	struct drm_device *drm;
+	struct exynos9820_dpp *dpps[EXYNOS9820_MAX_DPPS];
+	unsigned int num_dpps;
+	struct exynos9820_decon *decon;
+};
+
+static inline struct exynos9820_drm *to_exynos9820_drm(struct drm_device *drm)
+{
+	return drm->dev_private;
+}
+
+static inline struct exynos9820_decon *crtc_to_decon(struct drm_crtc *crtc)
+{
+	return container_of(crtc, struct exynos9820_crtc, base)->decon;
+}
+
+static inline struct exynos9820_dpp *plane_to_dpp(struct drm_plane *plane)
+{
+	return container_of(plane, struct exynos9820_plane, base)->dpp;
+}
+
+/* DECON window pool helpers for the planes */
+void exynos9820_decon_set_window(struct exynos9820_decon *decon, unsigned int win,
+				 unsigned int channel, unsigned int x, unsigned int y,
+				 unsigned int w, unsigned int h);
+void exynos9820_decon_clear_window(struct exynos9820_decon *decon, unsigned int win);
+
+/* DPP channel control for the CRTC */
+void exynos9820_dpp_reset(struct exynos9820_dpp *dpp);
+void exynos9820_dpp_program(struct exynos9820_dpp *dpp);
+
+extern struct platform_driver exynos9820_decon_driver;
+extern struct platform_driver exynos9820_dpp_driver;
+
+#endif /* __EXYNOS9820_DRM_H__ */
