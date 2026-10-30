@@ -43,9 +43,11 @@ properties:
     description: Combined controller interrupt (INTx pulses, link events)
 
   clocks:
-    maxItems: 8
+    minItems: 8
+    maxItems: 9
 
   clock-names:
+    minItems: 8
     items:
       - const: dbi
       - const: mstr
@@ -55,6 +57,7 @@ properties:
       - const: phy_apb
       - const: ref
       - const: ia
+      - const: oscclk
 
   samsung,pmu-syscon:
     $ref: /schemas/types.yaml#/definitions/phandle
@@ -108,8 +111,9 @@ examples:
                  <&cmu_fsys1 CLK_GOUT_FSYS1_PCIE_GEN2_PIPE2_DIGITAL_X1_WRAP_INST_0_I_APB_PCLK_SCL>,
                  <&cmu_fsys1 CLK_GOUT_FSYS1_PCIE_GEN2_IEEE1500_WRAPPER_FOR_PCIEG2_PHY_X1_INST_0_I_SCL_APB_PCLK>,
                  <&cmu_fsys1 CLK_GOUT_FSYS1_PCIE_GEN2_PHY_REFCLK_IN>,
-                 <&cmu_fsys1 CLK_GOUT_FSYS1_PCIE_IA_GEN2_I_CLK>;
-        clock-names = "dbi", "mstr", "slv", "sub_ctrl", "pipe_apb", "phy_apb", "ref", "ia";
+                 <&cmu_fsys1 CLK_GOUT_FSYS1_PCIE_IA_GEN2_I_CLK>,
+                 <&cmu_fsys1 CLK_GOUT_FSYS1_OSCCLK_CLK>;
+        clock-names = "dbi", "mstr", "slv", "sub_ctrl", "pipe_apb", "phy_apb", "ref", "ia", "oscclk";
         samsung,pmu-syscon = <&pmu_system_controller>;
         samsung,sysreg = <&sysreg_fsys1>;
         reset-gpios = <&gpf2 2 GPIO_ACTIVE_LOW>;
