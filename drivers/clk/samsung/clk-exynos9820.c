@@ -3276,8 +3276,14 @@ static const struct samsung_pll_clock top_pll_clks[] __initconst = {
 	    PLL_LOCKTIME_APLL_SHARED0, PLL_CON0_APLL_SHARED0, NULL),
 	PLL(pll_0822x, CLK_FOUT_APLL_SHARED1, "fout_apll_shared1", "oscclk",
 	    PLL_LOCKTIME_APLL_SHARED1, PLL_CON0_APLL_SHARED1, NULL),
-	PLL(pll_0818x, CLK_FOUT_PLL_G3D, "fout_pll_g3d", "oscclk",
-	    PLL_LOCKTIME_PLL_G3D, PLL_CON0_PLL_G3D, NULL),
+	/*
+	 * PLL_G3D and the G3D switch clock are programmed by the ACPM firmware
+	 * for the "g3d" DVFS domain (the GPU's clock in the DT); nothing on the
+	 * AP side consumes them, so keep clk_disable_unused() away from them.
+	 */
+	__PLL(pll_0818x, CLK_FOUT_PLL_G3D, "fout_pll_g3d", "oscclk",
+	      CLK_GET_RATE_NOCACHE | CLK_IGNORE_UNUSED,
+	      PLL_LOCKTIME_PLL_G3D, PLL_CON0_PLL_G3D, NULL),
 	PLL(pll_0817x, CLK_FOUT_PLL_SHARED0, "fout_pll_shared0", "oscclk",
 	    PLL_LOCKTIME_PLL_SHARED0, PLL_CON0_PLL_SHARED0, NULL),
 	PLL(pll_0817x, CLK_FOUT_PLL_SHARED1, "fout_pll_shared1", "oscclk",
@@ -3775,7 +3781,7 @@ static const struct samsung_gate_clock top_gate_clks[] __initconst = {
 	GATE(CLK_GOUT_CMU_G2D_MSCL, "gout_cmu_g2d_mscl", "mout_cmu_g2d_mscl",
 	     CLK_CON_GAT_GATE_CLKCMU_G2D_MSCL, 21, 0, 0),
 	GATE(CLK_GOUT_CMU_G3D_SWITCH, "gout_cmu_g3d_switch", "fout_pll_shared2",
-	     CLK_CON_GAT_GATE_CLKCMU_G3D_SWITCH, 21, 0, 0),
+	     CLK_CON_GAT_GATE_CLKCMU_G3D_SWITCH, 21, CLK_IGNORE_UNUSED, 0),
 	GATE(CLK_GOUT_CMU_HPM, "gout_cmu_hpm", "mout_cmu_hpm",
 	     CLK_CON_GAT_GATE_CLKCMU_HPM, 21, 0, 0),
 	GATE(CLK_GOUT_CMU_ISPHQ_BUS, "gout_cmu_isphq_bus", "mout_cmu_isphq_bus",
