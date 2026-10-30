@@ -44,7 +44,7 @@ properties:
 
   clocks:
     minItems: 8
-    maxItems: 9
+    maxItems: 10
 
   clock-names:
     minItems: 8
@@ -58,6 +58,7 @@ properties:
       - const: ref
       - const: ia
       - const: oscclk
+      - const: sysmmu
 
   samsung,pmu-syscon:
     $ref: /schemas/types.yaml#/definitions/phandle

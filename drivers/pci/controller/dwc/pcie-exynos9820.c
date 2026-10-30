@@ -20,6 +20,7 @@
 #include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
+#include <linux/dma-map-ops.h>
 #include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
@@ -301,10 +302,14 @@ static int exynos9820_pcie_host_init(struct dw_pcie_rp *pp)
 
 	/*
 	 * Mark the controller's AXI masters as shareable so that DMA is
-	 * coherent with the CPU caches (the DT node carries dma-coherent).
+	 * coherent with the CPU caches, but only when the DT node carries
+	 * dma-coherent; otherwise keep the transactions non-shareable and let
+	 * the DMA API maintain the caches.
 	 */
 	regmap_update_bits(ep->sysreg, SYSREG_PCIE_SHARABILITY,
-			   SYSREG_PCIE_SHARABLE_MASK, SYSREG_PCIE_SHARABLE_MASK);
+			   SYSREG_PCIE_SHARABLE_MASK,
+			   dev_is_dma_coherent(pci->dev) ?
+			   SYSREG_PCIE_SHARABLE_MASK : 0);
 
 	exynos9820_pcie_phy_power_on(ep);
 	exynos9820_pcie_rx_elecidle(ep, true);
