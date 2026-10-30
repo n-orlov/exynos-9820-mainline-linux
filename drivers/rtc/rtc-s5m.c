@@ -17,6 +17,16 @@
 #include <linux/mfd/samsung/core.h>
 #include <linux/mfd/samsung/rtc.h>
 #include <linux/mfd/samsung/s2mps14.h>
+#include <linux/mfd/samsung/s2mps19.h>
+
+/*
+ * S2MPS19 bring-up on Exynos 9820: the RTC is reached through the ACPM
+ * firmware, next to the regulators. Keep it read-only (no time, alarm or
+ * control writes) until the register map has been verified on hardware.
+ */
+static bool s2mps19_rw;
+module_param(s2mps19_rw, bool, 0444);
+MODULE_PARM_DESC(s2mps19_rw, "Allow writes to the S2MPS19 RTC (default: read-only)");
 
 /*
  * Maximum number of retries for checking changes in UDR field
@@ -108,6 +118,23 @@ static const struct s5m_rtc_reg_config s2mpg10_rtc_regs = {
 	.alarm0			= S2MPG10_RTC_A0SEC,
 	.alarm1			= S2MPG10_RTC_A1SEC,
 	.udr_update		= S2MPG10_RTC_UPDATE,
+	.autoclear_udr_mask	= S2MPS15_RTC_WUDR_MASK | S2MPS15_RTC_AUDR_MASK,
+	.read_time_udr_mask	= S2MPS_RTC_RUDR_MASK,
+	.write_time_udr_mask	= S2MPS15_RTC_WUDR_MASK,
+	.write_alarm_udr_mask	= S2MPS15_RTC_AUDR_MASK,
+};
+
+/*
+ * Register map for S2MPS19: S2MPS15 UDR bits, but a millisecond register
+ * precedes RTC_SEC (vendor rtc-s2mp.h, CONFIG_RTC_DRV_S2MPS19 layout).
+ */
+static const struct s5m_rtc_reg_config s2mps19_rtc_regs = {
+	.regs_count		= 7,
+	.time			= S2MPS19_RTC_SEC,
+	.ctrl			= S2MPS19_RTC_CTRL,
+	.alarm0			= S2MPS19_RTC_A0SEC,
+	.alarm1			= S2MPS19_RTC_A1SEC,
+	.udr_update		= S2MPS19_RTC_UPDATE,
 	.autoclear_udr_mask	= S2MPS15_RTC_WUDR_MASK | S2MPS15_RTC_AUDR_MASK,
 	.read_time_udr_mask	= S2MPS_RTC_RUDR_MASK,
 	.write_time_udr_mask	= S2MPS15_RTC_WUDR_MASK,
@@ -261,6 +288,11 @@ static int s5m_check_pending_alarm_interrupt(struct s5m_rtc_info *info,
 				&val);
 		val &= S2MPS_ALARM0_STATUS;
 		break;
+	case S2MPS19:
+		ret = regmap_read(info->s5m87xx->regmap_pmic,
+				  S2MPS19_PMIC_STATUS2, &val);
+		val &= S2MPS_ALARM0_STATUS;
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -302,6 +334,7 @@ static int s5m8767_rtc_set_alarm_reg(struct s5m_rtc_info *info)
 		udr_mask |= S5M_RTC_TIME_EN_MASK;
 		break;
 	case S2MPG10:
+	case S2MPS19:
 	case S2MPS15X:
 	case S2MPS14X:
 	case S2MPS13X:
@@ -353,6 +386,7 @@ static int s5m_rtc_read_time(struct device *dev, struct rtc_time *tm)
 	switch (info->device_type) {
 	case S5M8767X:
 	case S2MPG10:
+	case S2MPS19:
 	case S2MPS15X:
 	case S2MPS14X:
 	case S2MPS13X:
@@ -374,9 +408,13 @@ static int s5m_rtc_set_time(struct device *dev, struct rtc_time *tm)
 	u8 data[RTC_MAX_NUM_TIME_REGS];
 	int ret = 0;
 
+	if (info->device_type == S2MPS19 && !s2mps19_rw)
+		return -EPERM;
+
 	switch (info->device_type) {
 	case S5M8767X:
 	case S2MPG10:
+	case S2MPS19:
 	case S2MPS15X:
 	case S2MPS14X:
 	case S2MPS13X:
@@ -415,6 +453,7 @@ static int s5m_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alrm)
 	switch (info->device_type) {
 	case S5M8767X:
 	case S2MPG10:
+	case S2MPS19:
 	case S2MPS15X:
 	case S2MPS14X:
 	case S2MPS13X:
@@ -454,6 +493,7 @@ static int s5m_rtc_stop_alarm(struct s5m_rtc_info *info)
 	switch (info->device_type) {
 	case S5M8767X:
 	case S2MPG10:
+	case S2MPS19:
 	case S2MPS15X:
 	case S2MPS14X:
 	case S2MPS13X:
@@ -493,6 +533,7 @@ static int s5m_rtc_start_alarm(struct s5m_rtc_info *info)
 	switch (info->device_type) {
 	case S5M8767X:
 	case S2MPG10:
+	case S2MPS19:
 	case S2MPS15X:
 	case S2MPS14X:
 	case S2MPS13X:
@@ -528,9 +569,13 @@ static int s5m_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alrm)
 	u8 data[RTC_MAX_NUM_TIME_REGS];
 	int ret;
 
+	if (info->device_type == S2MPS19 && !s2mps19_rw)
+		return -EPERM;
+
 	switch (info->device_type) {
 	case S5M8767X:
 	case S2MPG10:
+	case S2MPS19:
 	case S2MPS15X:
 	case S2MPS14X:
 	case S2MPS13X:
@@ -592,6 +637,7 @@ static const struct rtc_class_ops s5m_rtc_ops = {
 
 static int s5m8767_rtc_init_reg(struct s5m_rtc_info *info)
 {
+	unsigned int ctrl;
 	u8 data[2];
 	int ret;
 
@@ -611,6 +657,27 @@ static int s5m8767_rtc_init_reg(struct s5m_rtc_info *info)
 		ret = regmap_raw_write(info->regmap, S5M_ALARM0_CONF, data, 2);
 		break;
 
+	case S2MPS19:
+		/*
+		 * Read-only bring-up: trust the mode the bootloader left in
+		 * RTC_CTRL and only switch the chip to binary 24-hour mode
+		 * when writes were allowed on the command line.
+		 */
+		ret = regmap_read(info->regmap, info->regs->ctrl, &ctrl);
+		if (ret < 0)
+			break;
+		if ((ctrl & (BCD_EN_MASK | MODEL24_MASK)) == MODEL24_MASK) {
+			info->rtc_24hr_mode = 1;
+			return 0;
+		}
+		if (!s2mps19_rw) {
+			dev_warn(info->dev,
+				 "RTC_CTRL=0x%02x is not binary/24h; read-only, not changing it (s2mps19_rw=1 would)\n",
+				 ctrl);
+			info->rtc_24hr_mode = !!(ctrl & MODEL24_MASK);
+			return 0;
+		}
+		fallthrough;
 	case S2MPG10:
 	case S2MPS15X:
 	case S2MPS14X:
@@ -714,6 +781,8 @@ static int s5m_rtc_probe(struct platform_device *pdev)
 					     "Failed to allocate regmap\n");
 	} else if (device_type == S2MPG10) {
 		info->regs = &s2mpg10_rtc_regs;
+	} else if (device_type == S2MPS19) {
+		info->regs = &s2mps19_rtc_regs;
 	} else {
 		return dev_err_probe(&pdev->dev, -ENODEV,
 				     "Unsupported device type %d\n",
@@ -812,6 +881,7 @@ static const struct platform_device_id s5m_rtc_id[] = {
 	{ .name = "s2mps13-rtc", .driver_data = S2MPS13X },
 	{ .name = "s2mps14-rtc", .driver_data = S2MPS14X },
 	{ .name = "s2mps15-rtc", .driver_data = S2MPS15X },
+	{ .name = "s2mps19-rtc", .driver_data = S2MPS19 },
 	{ }
 };
 MODULE_DEVICE_TABLE(platform, s5m_rtc_id);
