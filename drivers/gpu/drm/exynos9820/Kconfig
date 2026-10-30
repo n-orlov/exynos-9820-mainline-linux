@@ -9,9 +9,9 @@ config DRM_EXYNOS9820
 	select MFD_SYSCON
 	help
 	  DRM/KMS driver for the display unit of the Samsung Exynos 9820: the
-	  DECON_T display controller and the DPP/IDMA channels, feeding the
-	  DisplayPort link controller. The panel path (DECON_F, DSIM) is not
-	  handled.
+	  DECON display controllers and the DPP/IDMA channels, feeding the
+	  DisplayPort link controller (DECON_T) and the DSI panel through
+	  DSIM0 (DECON_F, opt-in with the decons= module parameter).
 
 config DRM_EXYNOS9820_DP
 	tristate "Samsung Exynos 9820 DisplayPort link controller"
@@ -29,3 +29,18 @@ config DRM_EXYNOS9820_DP
 	  by the DPU's DECON_T. The Type-C side (HPD, orientation and the
 	  pin assignment) comes from the USB-C connector's orientation and
 	  mode switches, which this bridge provides, or from sysfs.
+
+config DRM_EXYNOS9820_DSIM
+	tristate "Samsung Exynos 9820 MIPI DSI master (DSIM)"
+	depends on DRM_EXYNOS9820
+	select DRM_MIPI_DSI
+	select DRM_PANEL_BRIDGE
+	select DRM_DISPLAY_HELPER
+	select GENERIC_PHY
+	select GENERIC_PHY_MIPI_DPHY
+	default DRM_EXYNOS9820
+	help
+	  DRM bridge and MIPI DSI host driver for the DSIM of the Exynos 9820
+	  (the DPU20 generation: DSIM0 at 0x19080000 with its D-PHY). It can
+	  adopt a link the bootloader left running (commands only, no PHY or
+	  PLL re-initialisation) or bring the link up from scratch.
