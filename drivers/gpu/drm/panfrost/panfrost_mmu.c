@@ -970,6 +970,16 @@ int panfrost_mmu_init(struct panfrost_device *pfdev)
 		return err;
 	}
 
+	/*
+	 * The job interrupts are enabled at init, the MMU ones only by
+	 * panfrost_mmu_reset() on a runtime resume. A GPU that stays active
+	 * after probe (or a !CONFIG_PM kernel) never had them unmasked, so the
+	 * first heap-growth page fault was never serviced and the job hung
+	 * until the scheduler timeout.
+	 */
+	mmu_write(pfdev, MMU_INT_CLEAR, ~0);
+	mmu_write(pfdev, MMU_INT_MASK, ~0);
+
 	return 0;
 }
 
