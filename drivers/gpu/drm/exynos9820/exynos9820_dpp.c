@@ -155,13 +155,22 @@ static int dpp_plane_atomic_check(struct drm_plane *plane, struct drm_atomic_com
 						   false, true);
 }
 
-/* dpp_reg_configure_params(): the whole channel configuration, then the window */
+/*
+ * dpp_reg_configure_params(): the whole channel configuration, then the
+ * window. A channel that is off is reset and initialised first (Google's
+ * dpp_reg_init on enable); a running channel is only reconfigured: its
+ * registers are shadowed and DECON latches them at the next frame, while a
+ * software reset in the middle of a frame would cut the transfer DECON is
+ * waiting for.
+ */
 void exynos9820_dpp_program(struct exynos9820_dpp *dpp)
 {
 	const struct exynos9820_dpp_cfg *c = &dpp->cfg;
 
-	exynos9820_dpp_reset(dpp);
-	dpp_hw_init(dpp);
+	if (!dpp->enabled) {
+		exynos9820_dpp_reset(dpp);
+		dpp_hw_init(dpp);
+	}
 	dma_write(dpp, IDMA_SRC_OFFSET, WIN_POS(c->src_x, c->src_y));
 	dma_write(dpp, IDMA_SRC_SIZE, SIZE_VALUE(c->stride_px, c->lines));
 	dma_write(dpp, IDMA_IMG_SIZE, SIZE_VALUE(c->w, c->h));

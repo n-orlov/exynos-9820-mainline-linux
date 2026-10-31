@@ -42,6 +42,11 @@ unsigned int exynos9820_drm_decon_mask = BIT(2);
 module_param_named(decons, exynos9820_drm_decon_mask, uint, 0444);
 MODULE_PARM_DESC(decons, "bitmask of DECON instances to drive (default 0x4 = DECON_T/DP; 0x5 adds DECON_F/panel)");
 
+/* bring-up switches for the DP stop/start sequence (see exynos9820_decon.c) */
+unsigned int exynos9820_drm_stab = 0x7;
+module_param_named(stab, exynos9820_drm_stab, uint, 0644);
+MODULE_PARM_DESC(stab, "bit 0: CRTC off before the bridge, bit 1: DECON_T reset after a stop, bit 2: DECON_T reset before an enable (default 0x7)");
+
 DEFINE_DRM_GEM_DMA_FOPS(exynos9820_drm_fops);
 
 static const struct drm_driver exynos9820_drm_driver = {
@@ -73,7 +78,25 @@ static void exynos9820_drm_commit_tail(struct drm_atomic_commit *state)
 {
 	struct drm_device *dev = state->dev;
 
-	drm_atomic_helper_commit_modeset_disables(dev, state);
+	/*
+	 * The CRTC goes off before its bridge (Google's DP stop order): DECON's
+	 * per-frame stop needs the DP link to keep pulling the frame through
+	 * the long-hop channel. With the stream already off the stop times out,
+	 * the instant stop leaves DECON_T's output path half drained, and the
+	 * next enable shows a shifted or black picture.
+	 */
+	if (exynos9820_drm_stab & EXYNOS9820_STAB_CRTC_FIRST) {
+		drm_atomic_helper_commit_crtc_disable(dev, state);
+		drm_atomic_helper_commit_encoder_bridge_disable(dev, state);
+		drm_atomic_helper_commit_encoder_bridge_post_disable(dev, state);
+	} else {
+		drm_atomic_helper_commit_encoder_bridge_disable(dev, state);
+		drm_atomic_helper_commit_encoder_bridge_post_disable(dev, state);
+		drm_atomic_helper_commit_crtc_disable(dev, state);
+	}
+	drm_atomic_helper_update_legacy_modeset_state(dev, state);
+	drm_atomic_helper_calc_timestamping_constants(state);
+	drm_atomic_helper_commit_crtc_set_mode(dev, state);
 	drm_atomic_helper_commit_modeset_enables(dev, state);
 	drm_atomic_helper_commit_planes(dev, state, DRM_PLANE_COMMIT_ACTIVE_ONLY);
 	drm_atomic_helper_fake_vblank(state);

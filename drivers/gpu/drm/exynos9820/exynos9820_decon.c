@@ -289,18 +289,46 @@ static void decon_hw_commit(struct exynos9820_decon *decon)
 	mod_delayed_work(system_dfl_wq, &decon->stall_work, msecs_to_jiffies(DECON_STALL_MS));
 }
 
-/* decon_reg_stop(): per-frame stop, instant stop as the fallback */
+/* decon_reg_reset(): only on a stopped DECON; every register back to its default */
+static int decon_hw_sw_reset(struct exynos9820_decon *decon)
+{
+	u32 val;
+	int ret;
+
+	decon_update(decon, GLOBAL_CONTROL, GLOBAL_CONTROL_SRESET, GLOBAL_CONTROL_SRESET);
+	ret = readl_poll_timeout_atomic(decon->regs + GLOBAL_CONTROL, val,
+					!(val & GLOBAL_CONTROL_SRESET), 10, 2000);
+	if (ret)
+		dev_err(decon->dev, "software reset did not complete (%#x)\n", val);
+	return ret;
+}
+
+/*
+ * decon_reg_stop() as Google's driver does it for DP: TE_QACTIVE_PLL off,
+ * per-frame stop with the DP link still pulling (the commit tail disables
+ * the CRTC before the bridge), instant stop as the fallback, then a software
+ * reset so that no half-drained output FIFO or DPIF state survives into the
+ * next enable. TE_QACTIVE_PLL_ON sits in DECON0's CLOCK_CONTROL_0 and is
+ * shared with the panel path: it is left alone while DECON0 runs.
+ */
 static void decon_hw_stop(struct exynos9820_decon *decon)
 {
 	unsigned int i;
+	bool stopped;
 	int ret;
+
+	if (!decon->cmd_mode && decon->id != 0 &&
+	    !(readl(decon->win_regs + GLOBAL_CONTROL) & GLOBAL_CONTROL_RUN_STATUS))
+		decon0_update(decon, CLOCK_CONTROL_0, CLOCK_CONTROL_0_TE_QACTIVE_PLL_ON, 0);
 
 	decon_update(decon, GLOBAL_CONTROL, GLOBAL_CONTROL_DECON_EN_F, 0);
 	decon_update(decon, SHADOW_REG_UPDATE_REQ, SHADOW_REG_UPDATE_REQ_GLOBAL,
 		     SHADOW_REG_UPDATE_REQ_GLOBAL);
 	ret = decon_wait_run(decon, false, 40000);
 	if (ret) {
-		dev_dbg(decon->dev, "per-frame stop timed out, instant stop\n");
+		dev_warn(decon->dev, "per-frame stop timed out (%#x), instant stop\n",
+			 decon_read(decon, GLOBAL_CONTROL));
+		decon->instant_stops++;
 		decon_update(decon, GLOBAL_CONTROL,
 			     GLOBAL_CONTROL_DECON_EN | GLOBAL_CONTROL_DECON_EN_F, 0);
 		decon_update(decon, SHADOW_REG_UPDATE_REQ, SHADOW_REG_UPDATE_REQ_GLOBAL,
@@ -310,6 +338,7 @@ static void decon_hw_stop(struct exynos9820_decon *decon)
 			dev_err(decon->dev, "still running after instant stop (%#x)\n",
 				decon_read(decon, GLOBAL_CONTROL));
 	}
+	stopped = !ret;
 	decon_update(decon, GLOBAL_CONTROL, GLOBAL_CONTROL_DECON_EN, 0);
 
 	for (i = 0; i < decon->num_planes; i++)
@@ -326,6 +355,8 @@ static void decon_hw_stop(struct exynos9820_decon *decon)
 	decon_write(decon, INTERRUPT_ENABLE, 0);
 	decon_write(decon, INTERRUPT_PENDING, INT_PEND_FRAME_DONE | INT_PEND_FRAME_START |
 		    INT_PEND_EXTRA);
+	if (!decon->cmd_mode && stopped && (exynos9820_drm_stab & EXYNOS9820_STAB_STOP_RESET))
+		decon_hw_sw_reset(decon);
 	decon->running = false;
 	decon->adopted = false;
 }
@@ -404,7 +435,13 @@ static irqreturn_t decon_irq_handler(int irq, void *data)
 	if (val & INT_PEND_FRAME_START) {
 		decon_write(decon, INTERRUPT_PENDING, INT_PEND_FRAME_START);
 		decon->last_frame_start = jiffies;
-		if (decon->crtc)
+		/*
+		 * Only between vblank_on and vblank_off: a DECON the bootloader
+		 * left running interrupts from the moment its IRQ is requested,
+		 * before drm_vblank_init(), and after a failed bind (the panel
+		 * not there yet at boot) decon->crtc points to a freed CRTC.
+		 */
+		if (READ_ONCE(decon->vblank_active))
 			drm_crtc_handle_vblank(&decon->crtc->base);
 	}
 	if (val & INT_PEND_FRAME_DONE)
@@ -504,17 +541,22 @@ static void decon_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic_co
 		decon->last_frame_start = jiffies;
 		dev_info(decon->dev, "enabled for %ux%u (adopted)\n", decon->width, decon->height);
 		drm_crtc_vblank_on(crtc);
+		WRITE_ONCE(decon->vblank_active, true);
 		return;
 	}
 	if (hw_running) {
 		dev_warn(decon->dev, "already running at enable, stopping first\n");
 		decon->running = true;
 		decon_hw_stop(decon);
+	} else if (!decon->cmd_mode && (exynos9820_drm_stab & EXYNOS9820_STAB_ENABLE_RESET)) {
+		/* start from the reset state, whatever an earlier stop left behind */
+		decon_hw_sw_reset(decon);
 	}
 	decon_hw_init(decon);
 	decon->last_frame_start = jiffies;
 	dev_info(decon->dev, "enabled for %ux%u\n", decon->width, decon->height);
 	drm_crtc_vblank_on(crtc);
+	WRITE_ONCE(decon->vblank_active, true);
 }
 
 static void decon_crtc_atomic_disable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
@@ -523,6 +565,7 @@ static void decon_crtc_atomic_disable(struct drm_crtc *crtc, struct drm_atomic_c
 	unsigned int i;
 
 	cancel_delayed_work(&decon->stall_work);
+	WRITE_ONCE(decon->vblank_active, false);
 	drm_crtc_vblank_off(crtc);
 	scoped_guard(mutex, &decon->hw_lock) {
 		if (decon->cmd_mode && decon->adopted) {
@@ -721,6 +764,7 @@ static void decon_unbind(struct device *dev, struct device *master, void *data)
 	unsigned int i;
 
 	cancel_delayed_work_sync(&decon->stall_work);
+	WRITE_ONCE(decon->vblank_active, false);
 	scoped_guard(mutex, &decon->hw_lock) {
 		if (decon->cmd_mode && decon->adopted) {
 			/* leave the panel path as we found it, frames flowing */

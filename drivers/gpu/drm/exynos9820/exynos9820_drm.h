@@ -84,11 +84,13 @@ struct exynos9820_decon {
 	struct drm_bridge *bridge;
 	bool running;
 	bool colormap_on;
+	bool vblank_active;		/* the IRQ may report vblanks to the CRTC */
 	unsigned int width, height;
 	struct mutex hw_lock;		/* commit (begin..flush, enable, disable) vs the stall work */
 	struct delayed_work stall_work;
 	unsigned long last_frame_start;	/* jiffies */
 	unsigned int restarts;
+	unsigned int instant_stops;	/* per-frame stops that timed out */
 	struct exynos9820_dpp *planes[EXYNOS9820_MAX_DPPS];
 	unsigned int num_planes;
 	struct device_node *fb_region;	/* the bootloader framebuffer (simpledrm) it takes over */
@@ -131,6 +133,10 @@ void exynos9820_dpp_program(struct exynos9820_dpp *dpp);
 
 /* which DECON instances the driver binds (bit n = DECON n); set from the module parameter */
 extern unsigned int exynos9820_drm_decon_mask;
+extern unsigned int exynos9820_drm_stab;
+#define EXYNOS9820_STAB_CRTC_FIRST	BIT(0)
+#define EXYNOS9820_STAB_STOP_RESET	BIT(1)
+#define EXYNOS9820_STAB_ENABLE_RESET	BIT(2)
 
 extern struct platform_driver exynos9820_decon_driver;
 extern struct platform_driver exynos9820_dpp_driver;

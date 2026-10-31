@@ -58,6 +58,17 @@ static bool cea_range;
 module_param(cea_range, bool, 0644);
 MODULE_PARM_DESC(cea_range, "send CEA (limited) instead of VESA (full) range");
 
+/*
+ * A stream that is switched off and on again keeps the SST1 block's state:
+ * after DECON_T was stopped while the link still pulled (or the other way
+ * round) the mapper FIFO underflows for good and the picture stays black or
+ * shifted until the controller is reset. The vendor driver never re-enables
+ * a stream without its reg_init (software reset) in between.
+ */
+static unsigned int stream_reset = 2;
+module_param(stream_reset, uint, 0644);
+MODULE_PARM_DESC(stream_reset, "before a stream is re-enabled: 0 nothing, 1 cycle SST1_VIDEO_FUNC_EN, 2 link software reset + retrain, 3 full power cycle");
+
 struct exynos9820_dp_link {
 	unsigned int rate_khz;
 	unsigned int lanes;
@@ -97,6 +108,7 @@ struct exynos9820_dp {
 	u8 dpcd[DP_RECEIVER_CAP_SIZE];
 	struct exynos9820_dp_link link;
 	bool video_on;
+	bool stream_used;	/* a stream ran since the last reset: reset before the next one */
 	bool bist_on;
 	struct drm_display_mode mode;
 };
@@ -304,6 +316,7 @@ static int dp_power_on(struct exynos9820_dp *dp)
 	dp_link_functions_on(dp);
 
 	dp->powered = true;
+	dp->stream_used = false;
 	dev_info(dp->dev, "powered on: pin %c, %s orientation, %u lanes\n",
 		 dp->pin, dp->orientation == TYPEC_ORIENTATION_NORMAL ? "normal" : "reversed",
 		 lanes);
@@ -709,6 +722,39 @@ static void dp_video_start(struct exynos9820_dp *dp, bool bist)
 	dp_update(dp, SST1_VIDEO_ENABLE, VIDEO_EN, VIDEO_EN);
 	dp->video_on = true;
 	dp->bist_on = bist;
+	dp->stream_used = true;
+}
+
+/* Before a re-enable: the reset that the vendor's reg_init does (see stream_reset). */
+static void dp_stream_reset(struct exynos9820_dp *dp)
+{
+	unsigned int lanes = min(dp_pin_lanes(dp->pin), max_lanes);
+
+	switch (stream_reset) {
+	case 1:
+		dp_update(dp, SYSTEM_SST1_FUNCTION_ENABLE, SST1_VIDEO_FUNC_EN, 0);
+		udelay(10);
+		dp_update(dp, SYSTEM_SST1_FUNCTION_ENABLE, SST1_VIDEO_FUNC_EN, SST1_VIDEO_FUNC_EN);
+		dp_write(dp, SST1_INTERRUPT_STATUS_SET0, ~0u);
+		break;
+	case 2:
+		dp_link_sw_reset(dp);
+		dp_write(dp, SYSTEM_MAIN_LINK_LANE_COUNT, lanes);
+		if (dp_phy_set_link(dp, min(max_rate_khz, 270000U), lanes))
+			dev_err(dp->dev, "link PLL after the reset\n");
+		dp_link_functions_on(dp);
+		dp->link.trained = false;
+		break;
+	case 3:
+		dp_power_off(dp);
+		if (dp_power_on(dp))
+			dev_err(dp->dev, "power on after the stream reset failed\n");
+		break;
+	default:
+		return;
+	}
+	dev_dbg(dp->dev, "stream reset %u\n", stream_reset);
+	dp->stream_used = false;
 }
 
 static void dp_video_stop(struct exynos9820_dp *dp)
@@ -947,6 +993,8 @@ static void dp_bridge_atomic_enable(struct drm_bridge *bridge, struct drm_atomic
 		return;
 	}
 	dp_video_stop(dp);
+	if (dp->stream_used)
+		dp_stream_reset(dp);
 	ret = dp_link_up(dp);
 	if (ret) {
 		dev_err(dp->dev, "link training failed: %d\n", ret);
