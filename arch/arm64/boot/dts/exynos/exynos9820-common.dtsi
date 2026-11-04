@@ -12,6 +12,10 @@
 #include <dt-bindings/soc/samsung,exynos-usi.h>
 
 / {
+	aliases {
+		serial1 = &serial_bt;
+	};
+
 	battery: battery {
 		compatible = "simple-battery";
 		over-voltage-threshold-microvolt = <4500000>;
@@ -93,7 +97,7 @@
 			no-map;
 		};
 
-		framebuffer_region@ca000000 {
+		framebuffer_region: framebuffer_region@ca000000 {
 			reg = <0x0 0xca000000 (1440 * 3040 * 4)>;
 			no-map;
 		};
@@ -137,6 +141,17 @@
 
 		regulator-boot-on;
 	};
+
+	/* WLAN_EN of the BCM4375 module, the PCIe slot's power */
+	wlan_en: regulator-wlan-en {
+		compatible = "regulator-fixed";
+		regulator-name = "wlan_en";
+		gpio = <&gpg0 5 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <200000>;
+		pinctrl-0 = <&wlan_en_pins>;
+		pinctrl-names = "default";
+	};
 };
 
 &acpm_ipc {
@@ -161,6 +176,28 @@
 			};
 		};
 	};
+};
+
+&decon2 {
+	status = "okay";
+};
+
+&dp {
+	/* DP_SW_SEL: SBU orientation switch; CC orientation; AUX output enable */
+	orientation-gpios = <&gpg0 4 GPIO_ACTIVE_HIGH>;
+	sbu-sel-gpios = <&gpg4 0 GPIO_ACTIVE_HIGH>;
+	aux-oe-gpios = <&gpg1 6 GPIO_ACTIVE_LOW>;
+	orientation-switch;
+	mode-switch;
+	status = "okay";
+};
+
+&dpp2 {
+	status = "okay";
+};
+
+&gpu {
+	status = "okay";
 };
 
 &hsi2c10 {
@@ -210,6 +247,37 @@
 			haptic-supply = <&vib_regulator>;
 			pwms = <&pwm 1 48828 0>;
 		};
+
+		usbc: usbc {
+			compatible = "maxim,max77705-usbc";
+			interrupts = <3>;
+			maxim,charger = <&max77705_charger>;
+			vbus-supply = <&chg_otg_vbus>;
+
+			connector {
+				compatible = "usb-c-connector";
+				label = "USB-C";
+				data-role = "dual";
+				power-role = "dual";
+				try-power-role = "sink";
+				orientation-switch = <&usbdrd_phy>, <&dp>;
+				mode-switch = <&dp>;
+				displayport = <&dp>;
+
+				altmodes {
+					displayport {
+						svid = /bits/ 16 <0xff01>;
+						vdo = <0x00000846>;
+					};
+				};
+
+				port {
+					usbc_hs: endpoint {
+						remote-endpoint = <&usbdrd_dwc3_role_switch>;
+					};
+				};
+			};
+		};
 	};
 
 	max77705_charger: charger@69 {
@@ -218,6 +286,12 @@
 		monitored-battery = <&battery>;
 		interrupt-parent = <&max77705>;
 		interrupts = <0>;
+
+		chg_otg_vbus: usb-otg-vbus-regulator {
+			regulator-name = "usb_otg_vbus";
+			regulator-min-microamp = <500000>;
+			regulator-max-microamp = <1500000>;
+		};
 	};
 };
 
@@ -261,6 +335,12 @@
 		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV1>;
 	};
 
+	pcie0_wake: pcie0-wake-pins {
+		samsung,pins = "gpa3-2";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_INPUT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+	};
+
 	ts_int: ts-int-pins {
 		samsung,pins = "gpa1-0";
 		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
@@ -269,7 +349,28 @@
 	};
 };
 
+&pcie_0 {
+	pinctrl-0 = <&pcie0_clkreq &pcie0_wake>;
+	pinctrl-names = "default";
+	reset-gpios = <&gpf2 2 GPIO_ACTIVE_LOW>;
+	vpcie3v3-supply = <&wlan_en>;
+	status = "okay";
+};
+
+&pinctrl_peric0 {
+	wlan_en_pins: wlan-en-pins {
+		samsung,pins = "gpg0-5";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_OUTPUT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS5433_PIN_DRV_FAST_SR4>;
+		samsung,pin-con-pdn = <EXYNOS_PIN_PDN_PREV>;
+		samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
+	};
+};
+
 &pwm {
+	pinctrl-0 = <&pwm1_out>;
+	pinctrl-names = "default";
 	status = "okay";
 };
 
@@ -277,7 +378,21 @@
 	status = "okay";
 };
 
+&serial_bt {
+	uart-has-rtscts;
+	status = "okay";
+
+	bluetooth {
+		compatible = "brcm,bcm4345c5";
+		max-speed = <3000000>;
+		shutdown-gpios = <&gpm8 0 GPIO_ACTIVE_HIGH>;
+		device-wakeup-gpios = <&gpg2 0 GPIO_ACTIVE_HIGH>;
+		host-wakeup-gpios = <&gpa2 3 GPIO_ACTIVE_HIGH>;
+	};
+};
+
 &usbdrd_phy {
+	orientation-switch;
 	status = "okay";
 };
 
@@ -285,6 +400,24 @@
 	status = "okay";
 	vdd10-supply = <&reg_dummy>;
 	vdd33-supply = <&reg_dummy>;
+};
+
+&usbdrd_dwc3 {
+	dr_mode = "otg";
+	usb-role-switch;
+	role-switch-default-mode = "peripheral";
+	/* the 40 MHz reference clock: GFLADJ/frame timer, see s10-otg-kernel */
+	snps,ref-clock-period-ns = <15>;
+
+	port {
+		usbdrd_dwc3_role_switch: endpoint {
+			remote-endpoint = <&usbc_hs>;
+		};
+	};
+};
+
+&usi_bt {
+	status = "okay";
 };
 
 &usi3 {

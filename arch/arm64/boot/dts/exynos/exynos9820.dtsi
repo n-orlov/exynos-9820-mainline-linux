@@ -9,6 +9,7 @@
 #include <dt-bindings/clock/samsung,exynos9820-acpm.h>
 #include <dt-bindings/interrupt-controller/arm-gic.h>
 #include <dt-bindings/interrupt-controller/exynos9820.h>
+#include <dt-bindings/soc/samsung,exynos-usi.h>
 
 / {
 	compatible = "samsung,exynos9820";
@@ -675,6 +676,31 @@
 				     <GIC_SPI 477 IRQ_TYPE_LEVEL_HIGH>;
 		};
 
+		watchdog_cl0: watchdog@10050000 {
+			compatible = "samsung,exynos9820-wdt";
+			reg = <0x10050000 0x100>;
+			interrupts = <GIC_SPI 464 IRQ_TYPE_LEVEL_HIGH>;
+			clock-names = "watchdog", "watchdog_src";
+			clocks = <&cmu_peris CLK_GOUT_PERIS_WDT_CLUSTER0_PCLK>,
+				 <&oscclk>;
+			samsung,syscon-phandle = <&pmu_system_controller>;
+			samsung,cluster-index = <0>;
+			timeout-sec = <30>;
+		};
+
+		watchdog_cl2: watchdog@10060000 {
+			compatible = "samsung,exynos9820-wdt";
+			reg = <0x10060000 0x100>;
+			interrupts = <GIC_SPI 465 IRQ_TYPE_LEVEL_HIGH>;
+			clock-names = "watchdog", "watchdog_src";
+			clocks = <&cmu_peris CLK_GOUT_PERIS_WDT_CLUSTER2_PCLK>,
+				 <&oscclk>;
+			samsung,syscon-phandle = <&pmu_system_controller>;
+			samsung,cluster-index = <2>;
+			timeout-sec = <30>;
+			status = "disabled";
+		};
+
 		tmu_top: thermal-sensor@10090000 {
 			compatible = "samsung,exynos9820-tmu-top";
 			reg = <0x10090000 0x800>;
@@ -801,9 +827,11 @@
 			#clock-cells = <1>;
 
 			clock-names = "oscclk",
-				      "bus";
+				      "bus",
+				      "ip";
 			clocks = <&oscclk>,
-				 <&cmu_top CLK_DOUT_CMU_PERIC1_BUS>;
+				 <&cmu_top CLK_DOUT_CMU_PERIC1_BUS>,
+				 <&cmu_top CLK_DOUT_CMU_PERIC1_IP>;
 			samsung,sysreg = <&sysreg_peric1>;
 		};
 
@@ -817,6 +845,38 @@
 			compatible = "samsung,exynos9820-pinctrl";
 			reg = <0x10830000 0x1000>;
 			interrupts = <GIC_SPI 407 IRQ_TYPE_LEVEL_HIGH>;
+		};
+
+		usi_bt: usi@108400c0 {
+			compatible = "samsung,exynos850-usi";
+			reg = <0x108400c0 0x20>;
+			samsung,sysreg = <&sysreg_peric1 0x1000>;
+			samsung,mode = <USI_MODE_UART>;
+			/* the UART serial driver needs CLKREQ_ON or it loses characters */
+			samsung,clkreq-on;
+			#address-cells = <1>;
+			#size-cells = <1>;
+			ranges;
+
+			clock-names = "pclk", "ipclk";
+			clocks = <&cmu_peric1 CLK_GOUT_PERIC1_UART_BT_PCLK>,
+				 <&cmu_peric1 CLK_GOUT_PERIC1_UART_BT_IPCLK>;
+			status = "disabled";
+
+			serial_bt: serial@10840000 {
+				compatible = "samsung,exynos7870-uart",
+					     "samsung,exynos8895-uart";
+				/* 0xc0 long: the USI registers start at +0xc0 */
+				reg = <0x10840000 0xc0>;
+				interrupts = <GIC_SPI 408 IRQ_TYPE_LEVEL_HIGH>;
+				clock-names = "uart", "clk_uart_baud0";
+				clocks = <&cmu_peric1 CLK_GOUT_PERIC1_UART_BT_PCLK>,
+					 <&cmu_peric1 CLK_GOUT_PERIC1_UART_BT_IPCLK>;
+				pinctrl-0 = <&uart1_bus>;
+				pinctrl-names = "default";
+				samsung,uart-fifosize = <256>;
+				status = "disabled";
+			};
 		};
 
 		cmu_fsys0a: clock-controller@10a00000 {
@@ -833,13 +893,20 @@
 		};
 
 		usbdrd_phy: phy@10b00000 {
-			compatible = "samsung,exynos990-usbdrd-phy";
-			reg = <0x10b00000 0x200>;
+			compatible = "samsung,exynos9820-usbdrd-phy";
+			reg = <0x10b00000 0x200>,
+			      <0x10af0000 0x800>,
+			      <0x10ae0000 0x2800>;
+			reg-names = "phy", "pcs", "pma";
 			#phy-cells = <1>;
 
 			clock-names = "phy",
+				      "usbdp_ref",
+				      "usbdp_apb",
 				      "ref";
 			clocks = <&cmu_fsys0a CLK_GOUT_FSYS0A_USB31DRD_ACLK_PHYCTRL>,
+				 <&cmu_fsys0a CLK_GOUT_FSYS0A_USB31DRD_I_USBDPPHY_REF_SOC_PLL>,
+				 <&cmu_fsys0a CLK_GOUT_FSYS0A_USB31DRD_I_USBDPPHY_SCL_APB_PCLK>,
 				 <&oscclk>;
 
 			samsung,pmu-syscon = <&pmu_system_controller>;
@@ -876,9 +943,11 @@
 			#clock-cells = <1>;
 
 			clock-names = "oscclk",
-				      "bus";
+				      "bus",
+				      "dpgtc";
 			clocks = <&oscclk>,
-				 <&cmu_top CLK_DOUT_CMU_FSYS0_BUS>;
+				 <&cmu_top CLK_DOUT_CMU_FSYS0_BUS>,
+				 <&cmu_top CLK_DOUT_CMU_FSYS0_DPGTC>;
 			samsung,sysreg = <&sysreg_fsys0>;
 		};
 
@@ -892,6 +961,24 @@
 			compatible = "samsung,exynos9820-pinctrl";
 			reg = <0x13030000 0x1000>;
 			interrupts = <GIC_SPI 240 IRQ_TYPE_LEVEL_HIGH>;
+		};
+
+		dp: dp-controller@130b0000 {
+			compatible = "samsung,exynos9820-dp";
+			reg = <0x130b0000 0x10000>;
+			interrupts = <GIC_SPI 248 IRQ_TYPE_LEVEL_HIGH>;
+			clock-names = "pclk", "gtc";
+			clocks = <&cmu_fsys0 CLK_GOUT_FSYS0_DP_LINK_I_PCLK>,
+				 <&cmu_fsys0 CLK_GOUT_FSYS0_DP_LINK_I_DP_GTC_CLK>;
+			phys = <&usbdrd_phy 1>;
+			phy-names = "dp";
+			status = "disabled";
+
+			port {
+				dp_in: endpoint {
+					remote-endpoint = <&decon2_out>;
+				};
+			};
 		};
 
 		cmu_fsys1: clock-controller@13c00000 {
@@ -967,6 +1054,40 @@
 			reg-names = "phy-pma";
 			#phy-cells = <0>;
 			samsung,pmu-syscon = <&pmu_system_controller>;
+		};
+
+		pcie_0: pcie@13ed0000 {
+			compatible = "samsung,exynos9820-pcie";
+			reg = <0x13ed0000 0x1000>,
+			      <0x13f00000 0x1000>,
+			      <0x14ffe000 0x2000>,
+			      <0x13ef0000 0x1000>,
+			      <0x13ee0000 0x1fc>;
+			reg-names = "elbi", "dbi", "config", "pma", "pcs";
+			interrupts = <GIC_SPI 253 IRQ_TYPE_LEVEL_HIGH>;
+			clock-names = "dbi", "mstr", "slv", "sub_ctrl",
+				      "pipe_apb", "phy_apb", "ref", "ia";
+			clocks = <&cmu_fsys1 CLK_GOUT_FSYS1_PCIE_GEN2_DBI_ACLK>,
+				 <&cmu_fsys1 CLK_GOUT_FSYS1_PCIE_GEN2_MSTR_ACLK>,
+				 <&cmu_fsys1 CLK_GOUT_FSYS1_PCIE_GEN2_SLV_ACLK>,
+				 <&cmu_fsys1 CLK_GOUT_FSYS1_PCIE_GEN2_PCIE_SUB_CTRL_INST_0_I_DRIVER_APB_CLK>,
+				 <&cmu_fsys1 CLK_GOUT_FSYS1_PCIE_GEN2_PIPE2_DIGITAL_X1_WRAP_INST_0_I_APB_PCLK_SCL>,
+				 <&cmu_fsys1 CLK_GOUT_FSYS1_PCIE_GEN2_IEEE1500_WRAPPER_FOR_PCIEG2_PHY_X1_INST_0_I_SCL_APB_PCLK>,
+				 <&cmu_fsys1 CLK_GOUT_FSYS1_PCIE_GEN2_PHY_REFCLK_IN>,
+				 <&cmu_fsys1 CLK_GOUT_FSYS1_PCIE_IA_GEN2_I_CLK>;
+			samsung,sysreg = <&sysreg_fsys1>;
+			samsung,pmu-syscon = <&pmu_system_controller>;
+			#address-cells = <3>;
+			#size-cells = <2>;
+			device_type = "pci";
+			bus-range = <0x00 0x01>;
+			ranges = <0x82000000 0x0 0x14000000 0x14000000 0x0 0xff0000>;
+			num-lanes = <1>;
+			max-link-speed = <2>;
+			#interrupt-cells = <1>;
+			interrupt-map-mask = <0 0 0 0>;
+			interrupt-map = <0 0 0 0 &gic GIC_SPI 253 IRQ_TYPE_LEVEL_HIGH>;
+			status = "disabled";
 		};
 
 		pinctrl_vts: pinctrl@15580000 {
@@ -1253,6 +1374,64 @@
 			/* Clock omitted to keep the clock driver simple */
 		};
 
+		gpu: gpu@18500000 {
+			compatible = "samsung,exynos9820-mali", "arm,mali-bifrost";
+			reg = <0x18500000 0x5000>;
+			interrupts = <GIC_SPI 288 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 287 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 289 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "job", "mmu", "gpu";
+			/* G3D DVFS is owned by APM firmware: ACPM sets the rate */
+			clocks = <&acpm_ipc EXYNOS9820_CLK_ACPM_DVFS_G3D>;
+			clock-names = "core";
+			power-domains = <&pd_embedded_g3d>;
+			operating-points-v2 = <&gpu_opp_table>;
+			dynamic-power-coefficient = <625>;
+			#cooling-cells = <2>;
+			status = "disabled";
+
+			gpu_opp_table: opp-table {
+				compatible = "operating-points-v2";
+
+				opp-156000000 {
+					opp-hz = /bits/ 64 <156000000>;
+				};
+
+				opp-200000000 {
+					opp-hz = /bits/ 64 <200000000>;
+				};
+
+				opp-260000000 {
+					opp-hz = /bits/ 64 <260000000>;
+				};
+
+				opp-325000000 {
+					opp-hz = /bits/ 64 <325000000>;
+				};
+
+				opp-377000000 {
+					opp-hz = /bits/ 64 <377000000>;
+				};
+
+				opp-433000000 {
+					opp-hz = /bits/ 64 <433000000>;
+				};
+
+				opp-572000000 {
+					opp-hz = /bits/ 64 <572000000>;
+				};
+
+				opp-650000000 {
+					opp-hz = /bits/ 64 <650000000>;
+				};
+
+				opp-702000000 {
+					opp-hz = /bits/ 64 <702000000>;
+					turbo-mode;
+				};
+			};
+		};
+
 		pinctrl_aud: pinctrl@18c60000 {
 			compatible = "samsung,exynos9820-pinctrl";
 			reg = <0x18c60000 0x1000>;
@@ -1274,6 +1453,109 @@
 			compatible = "samsung,exynos9820-dpu-sysreg", "syscon";
 			reg = <0x19010000 0x10000>;
 			clocks = <&cmu_dpu CLK_GOUT_DPU_SYSREG_DPU_PCLK>;
+		};
+
+		dpp0: dpp@19021000 {
+			compatible = "samsung,exynos9820-dpp";
+			reg = <0x19021000 0x1000>, <0x19071000 0x1000>;
+			reg-names = "dpp", "dma";
+			interrupts = <GIC_SPI 198 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 205 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "dma", "dpp";
+			clock-names = "dpp", "dma";
+			clocks = <&cmu_dpu CLK_GOUT_DPU_ACLK_DPP>,
+				 <&cmu_dpu CLK_GOUT_DPU_ACLK_DMA>;
+			status = "disabled";
+		};
+
+		dpp2: dpp@19022000 {
+			compatible = "samsung,exynos9820-dpp";
+			reg = <0x19022000 0x1000>, <0x19072000 0x1000>;
+			reg-names = "dpp", "dma";
+			interrupts = <GIC_SPI 199 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 206 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "dma", "dpp";
+			clock-names = "dpp", "dma";
+			clocks = <&cmu_dpu CLK_GOUT_DPU_ACLK_DPP>,
+				 <&cmu_dpu CLK_GOUT_DPU_ACLK_DMA>;
+			status = "disabled";
+		};
+
+		/* DECON_F: the internal panel (DSIM0) */
+		decon0: decon@19030000 {
+			compatible = "samsung,exynos9820-decon";
+			reg = <0x19030000 0x10000>, <0x19030000 0x10000>;
+			reg-names = "decon", "shared";
+			interrupts = <GIC_SPI 183 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 184 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 189 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "frame_start", "frame_done", "extra";
+			clock-names = "aclk";
+			clocks = <&cmu_dpu CLK_GOUT_DPU_ACLK_DECON>;
+			samsung,sysreg = <&sysreg_dpu>;
+			samsung,decon-id = <0>;
+			samsung,dpps = <&dpp0>;
+			pinctrl-0 = <&decon_te>;
+			pinctrl-names = "default";
+			status = "disabled";
+
+			port {
+				decon0_out: endpoint {
+					remote-endpoint = <&dsim0_in>;
+				};
+			};
+		};
+
+		/* DECON_T: DisplayPort */
+		decon2: decon@19050000 {
+			compatible = "samsung,exynos9820-decon";
+			reg = <0x19050000 0x10000>, <0x19030000 0x10000>;
+			reg-names = "decon", "shared";
+			interrupts = <GIC_SPI 195 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 196 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 197 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "frame_start", "frame_done", "extra";
+			clock-names = "aclk";
+			clocks = <&cmu_dpu CLK_GOUT_DPU_ACLK_DECON>;
+			samsung,sysreg = <&sysreg_dpu>;
+			samsung,decon-id = <2>;
+			samsung,dpps = <&dpp2>;
+			status = "disabled";
+
+			port {
+				decon2_out: endpoint {
+					remote-endpoint = <&dp_in>;
+				};
+			};
+		};
+
+		dsim0: dsi@19080000 {
+			compatible = "samsung,exynos9820-dsim";
+			reg = <0x19080000 0x300>,
+			      <0x19161000 0x800>,
+			      <0x19160000 0x100>;
+			reg-names = "dsim", "phy", "phy_top";
+			interrupts = <GIC_SPI 190 IRQ_TYPE_LEVEL_HIGH>;
+			clock-names = "pclk";
+			clocks = <&cmu_dpu CLK_GOUT_DPU_AD_APB_MIPI_DSIM0_PCLKS>;
+			samsung,sysreg = <&sysreg_dpu>;
+			samsung,pmu-syscon = <&pmu_system_controller>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+
+					dsim0_in: endpoint {
+						remote-endpoint = <&decon0_out>;
+					};
+				};
+			};
 		};
 
 		sysreg_core: syscon@1a020000 {
