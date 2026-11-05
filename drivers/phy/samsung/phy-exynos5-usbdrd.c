@@ -2209,13 +2209,15 @@ static void exynos9820_usbdp_pma_ready(struct exynos5_usbdrd_phy *phy_drd)
 	udelay(1);
 }
 
+#define EXYNOS9820_LCPLL_ATTEMPTS	3
+
 static int exynos9820_usbdp_phy_init(struct phy *phy)
 {
 	struct phy_usb_instance *inst = phy_get_drvdata(phy);
 	struct exynos5_usbdrd_phy *phy_drd = to_usbdrd_phy(inst);
 	void __iomem *pma = phy_drd->reg_pma;
 	void __iomem *ctl = phy_drd->reg_phy + EXYNOS850_DRD_SECPMACTL;
-	unsigned int i;
+	unsigned int i, attempt;
 	u32 val;
 	int ret;
 
@@ -2227,28 +2229,42 @@ static int exynos9820_usbdp_phy_init(struct phy *phy)
 
 	/* the PMA registers are only reachable with the PMU isolation released */
 	inst->phy_cfg->phy_isol(inst, false);
-	exynos9820_usbdp_pma_ready(phy_drd);
 
-	/* load the defaults with the DP common block held in reset */
-	writel(readl(pma + EXYNOS9820_PMA_CMN_REG00E3) & ~CMN_REG00E3_DP_CMN_RSTN,
-	       pma + EXYNOS9820_PMA_CMN_REG00E3);
-	for (i = 0; i < ARRAY_SIZE(exynos9820_usbdp_defaults); i++)
-		writel(exynos9820_usbdp_defaults[i].value,
-		       pma + exynos9820_usbdp_defaults[i].offset);
-	val = readl(pma + EXYNOS9820_PMA_CMN_REG0009);
-	FIELD_MODIFY(CMN_REG0009_ANA_AUX_TX_LVL_CTRL, &val, 0xd);
-	writel(val, pma + EXYNOS9820_PMA_CMN_REG0009);
-	writel(0, pma + EXYNOS9820_PMA_CMN_REG0096);
+	/*
+	 * The LCPLL occasionally misses its lock on an attach (seen once in a
+	 * few dozen, CMN_REG00D4 0x38). Another pass from the PMA resets has
+	 * always locked so far.
+	 */
+	for (attempt = 1; attempt <= EXYNOS9820_LCPLL_ATTEMPTS; attempt++) {
+		exynos9820_usbdp_pma_ready(phy_drd);
 
-	/* release the PMA: init first, then the common and transceiver blocks */
-	writel(readl(ctl) & ~SECPMACTL_PMA_INIT_SW_RST, ctl);
-	udelay(1);
-	writel(readl(ctl) & ~(SECPMACTL_PMA_CMN_SW_RST | SECPMACTL_PMA_TRSV_SW_RST), ctl);
+		/* load the defaults with the DP common block held in reset */
+		writel(readl(pma + EXYNOS9820_PMA_CMN_REG00E3) & ~CMN_REG00E3_DP_CMN_RSTN,
+		       pma + EXYNOS9820_PMA_CMN_REG00E3);
+		for (i = 0; i < ARRAY_SIZE(exynos9820_usbdp_defaults); i++)
+			writel(exynos9820_usbdp_defaults[i].value,
+			       pma + exynos9820_usbdp_defaults[i].offset);
+		val = readl(pma + EXYNOS9820_PMA_CMN_REG0009);
+		FIELD_MODIFY(CMN_REG0009_ANA_AUX_TX_LVL_CTRL, &val, 0xd);
+		writel(val, pma + EXYNOS9820_PMA_CMN_REG0009);
+		writel(0, pma + EXYNOS9820_PMA_CMN_REG0096);
 
-	ret = readl_poll_timeout(pma + EXYNOS9820_PMA_CMN_REG00D4, val,
-				 val & CMN_REG00D4_ANA_LCPLL_LOCK_DONE, 50, 10000);
+		/* release the PMA: init first, then the common and transceiver blocks */
+		writel(readl(ctl) & ~SECPMACTL_PMA_INIT_SW_RST, ctl);
+		udelay(1);
+		writel(readl(ctl) & ~(SECPMACTL_PMA_CMN_SW_RST | SECPMACTL_PMA_TRSV_SW_RST), ctl);
+
+		ret = readl_poll_timeout(pma + EXYNOS9820_PMA_CMN_REG00D4, val,
+					 val & CMN_REG00D4_ANA_LCPLL_LOCK_DONE, 50, 20000);
+		if (!ret)
+			break;
+		dev_warn(phy_drd->dev, "combo PHY LCPLL did not lock (%#x), attempt %u/%u\n",
+			 val, attempt, EXYNOS9820_LCPLL_ATTEMPTS);
+	}
 	if (ret)
-		dev_err(phy_drd->dev, "combo PHY LCPLL did not lock (%#x)\n", val);
+		dev_err(phy_drd->dev, "combo PHY LCPLL did not lock\n");
+	else if (attempt > 1)
+		dev_info(phy_drd->dev, "combo PHY LCPLL locked on attempt %u\n", attempt);
 
 	clk_bulk_disable_unprepare(phy_drd->drv_data->n_clks, phy_drd->clks);
 	return ret;

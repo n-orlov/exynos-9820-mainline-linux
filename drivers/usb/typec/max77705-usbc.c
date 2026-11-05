@@ -562,6 +562,13 @@ static int usbc_read_identity(struct max77705_usbc *u)
 		typec_partner_set_identity(u->partner);
 		typec_partner_set_svdm_version(u->partner, PD_VDO_SVDM_VER(hdr) ?
 					       SVDM_VER_2_0 : SVDM_VER_1_0);
+		/*
+		 * The firmware does not report the negotiated spec revision.
+		 * Structured VDM 2.x only exists from PD 3.0 on, and a PD 3.0
+		 * port answers a PD 2.0 partner with SVDM 1.0: good enough for
+		 * usb_power_delivery_revision.
+		 */
+		typec_partner_set_pd_revision(u->partner, PD_VDO_SVDM_VER(hdr) ? 0x0300 : 0x0200);
 	}
 	dev_info(u->dev, "partner: VID %04x PID %04x (ID header %#010x)\n",
 		 PD_IDH_VID(vdo[0]), PD_PRODUCT_PID(vdo[2]), vdo[0]);

@@ -56,6 +56,8 @@
 #define DECON_T_FIRST_WINDOW	4
 /* no frame start for this long after an update: DECON has stalled */
 #define DECON_STALL_MS		150
+/* restarts in a row without a frame start before the DECON counts as starved */
+#define DECON_MAX_RESTARTS	3
 /* a command-mode frame takes one TE period; the vendor waits 50 ms for idle */
 #define DECON_IDLE_US		50000
 
@@ -279,6 +281,8 @@ static void decon_hw_commit(struct exynos9820_decon *decon)
 		decon->running = true;
 		return;
 	}
+	if (decon->starved)
+		return;
 	if (!decon->running) {
 		ret = decon_wait_run(decon, true, 20000);
 		if (ret)
@@ -384,6 +388,7 @@ static void decon_hw_restart(struct exynos9820_decon *decon)
 	bool any = false;
 
 	decon->restarts++;
+	decon->stall_restarts++;
 	dev_warn(decon->dev, "no frame start after the update (SHADOW %#x, GC %#x, EXTRA %#x): restart %u\n",
 		 decon_read(decon, SHADOW_REG_UPDATE_REQ), decon_read(decon, GLOBAL_CONTROL),
 		 decon_read(decon, EXTRA_INTERRUPT_PENDING), decon->restarts);
@@ -419,9 +424,27 @@ static void decon_stall_work(struct work_struct *work)
 	 * for the flip event that the stalled DECON will never deliver.
 	 */
 	guard(mutex)(&decon->hw_lock);
-	if (decon->running &&
-	    time_after(jiffies, decon->last_frame_start + msecs_to_jiffies(DECON_STALL_MS)))
+	if (!decon->running || decon->starved ||
+	    !time_after(jiffies, decon->last_frame_start + msecs_to_jiffies(DECON_STALL_MS)))
+		return;
+	if (decon->cmd_mode || decon->stall_restarts < DECON_MAX_RESTARTS) {
 		decon_hw_restart(decon);
+		return;
+	}
+
+	/*
+	 * Nothing drives this DECON any more (the DP link is gone or failed to
+	 * train). Restarting it every 270 ms only spams the log, and the flip
+	 * events armed for it would keep commits waiting 10 s for flip_done.
+	 * Stop it, complete what is armed with one vblank, and let the
+	 * hotplug path disable the CRTC.
+	 */
+	dev_warn(decon->dev, "no frame start after %u restarts: stopped until the next enable\n",
+		 decon->stall_restarts);
+	decon->starved = true;
+	decon_hw_stop(decon);
+	if (READ_ONCE(decon->vblank_active))
+		drm_crtc_handle_vblank(&decon->crtc->base);
 }
 
 static irqreturn_t decon_irq_handler(int irq, void *data)
@@ -435,6 +458,7 @@ static irqreturn_t decon_irq_handler(int irq, void *data)
 	if (val & INT_PEND_FRAME_START) {
 		decon_write(decon, INTERRUPT_PENDING, INT_PEND_FRAME_START);
 		decon->last_frame_start = jiffies;
+		decon->stall_restarts = 0;
 		/*
 		 * Only between vblank_on and vblank_off: a DECON the bootloader
 		 * left running interrupts from the moment its IRQ is requested,
@@ -544,6 +568,8 @@ static void decon_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic_co
 		WRITE_ONCE(decon->vblank_active, true);
 		return;
 	}
+	decon->starved = false;
+	decon->stall_restarts = 0;
 	if (hw_running) {
 		dev_warn(decon->dev, "already running at enable, stopping first\n");
 		decon->running = true;
@@ -629,7 +655,8 @@ static void decon_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_com
 
 	spin_lock_irq(&crtc->dev->event_lock);
 	if (crtc->state->event) {
-		if (drm_crtc_vblank_get(crtc) == 0)
+		/* a starved DECON never sends a vblank: complete the flip now */
+		if (!READ_ONCE(decon->starved) && drm_crtc_vblank_get(crtc) == 0)
 			drm_crtc_arm_vblank_event(crtc, crtc->state->event);
 		else
 			drm_crtc_send_vblank_event(crtc, crtc->state->event);

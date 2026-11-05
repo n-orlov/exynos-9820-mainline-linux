@@ -90,6 +90,14 @@ struct exynos9820_decon {
 	struct delayed_work stall_work;
 	unsigned long last_frame_start;	/* jiffies */
 	unsigned int restarts;
+	unsigned int stall_restarts;	/* restarts since the last frame start */
+	/*
+	 * Restarts did not bring frames back (video mode, usually no DP pixel
+	 * clock after the link went away): the DECON is stopped, commits only
+	 * program registers, and flip events complete at once. Cleared by the
+	 * next enable.
+	 */
+	bool starved;
 	unsigned int instant_stops;	/* per-frame stops that timed out */
 	struct exynos9820_dpp *planes[EXYNOS9820_MAX_DPPS];
 	unsigned int num_planes;

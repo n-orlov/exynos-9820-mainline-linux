@@ -78,6 +78,9 @@ struct exynos9820_dp_link {
 	u8 pre[4];
 };
 
+/* link training failures in a row before we stop re-probing the sink */
+#define DP_TRAIN_RETRIES	3
+
 struct exynos9820_dp {
 	struct device *dev;
 	void __iomem *regs;
@@ -94,6 +97,7 @@ struct exynos9820_dp {
 
 	struct mutex lock;		/* hardware and the state below */
 	struct work_struct hpd_work;
+	struct work_struct notify_work;	/* hotplug to DRM, never from the Type-C path */
 
 	/* requested through the Type-C switches or sysfs */
 	bool hpd_req;
@@ -110,6 +114,7 @@ struct exynos9820_dp {
 	bool video_on;
 	bool stream_used;	/* a stream ran since the last reset: reset before the next one */
 	bool bist_on;
+	unsigned int train_failures;	/* in a row; a fresh HPD clears them */
 	struct drm_display_mode mode;
 };
 
@@ -776,7 +781,6 @@ static void dp_video_stop(struct exynos9820_dp *dp)
 
 static void dp_hpd_update(struct exynos9820_dp *dp)
 {
-	enum drm_connector_status status;
 	int ret;
 
 	scoped_guard(mutex, &dp->lock) {
@@ -800,8 +804,23 @@ static void dp_hpd_update(struct exynos9820_dp *dp)
 			dp_power_off(dp);
 			dp->status = connector_status_disconnected;
 		}
-		status = dp->status;
 	}
+	schedule_work(&dp->notify_work);
+}
+
+/*
+ * drm_bridge_hpd_notify() ends in a probe and, through the fbdev client, a
+ * modeset that can wait for flip_done. Called from the Type-C mux it held the
+ * max77705 event queue (detach, role and partner updates) for as long as
+ * that took: 42 s with a starved DECON. Always from here instead.
+ */
+static void dp_notify_work(struct work_struct *work)
+{
+	struct exynos9820_dp *dp = container_of(work, struct exynos9820_dp, notify_work);
+	enum drm_connector_status status;
+
+	scoped_guard(mutex, &dp->lock)
+		status = dp->status;
 	drm_bridge_hpd_notify(&dp->bridge, status);
 }
 
@@ -828,9 +847,9 @@ static int dp_typec_sw_set(struct typec_switch_dev *sw, enum typec_orientation o
 /*
  * The DisplayPort alternate mode driver reports the negotiated pin assignment
  * as the mux state, with the Status Update / Attention VDO (HPD) as its data,
- * and the safe/USB state when the mode is left. Synchronous: the link is up
- * (or down) when this returns, so the connector's detect() agrees with the
- * OOB hotplug event that follows.
+ * and the safe/USB state when the mode is left. The link is up (or down) when
+ * this returns, so detect() is current; DRM hears of it from notify_work,
+ * outside the Type-C event path.
  */
 static int dp_typec_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *state)
 {
@@ -853,6 +872,8 @@ static int dp_typec_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *s
 		}
 		if (pin)
 			dp->pin = pin;
+		if (hpd != dp->hpd_req)
+			dp->train_failures = 0;
 		dp->hpd_req = hpd;
 		dev_dbg(dp->dev, "typec mux: mode %lu pin %c hpd %d\n", state->mode,
 			pin ?: '-', hpd);
@@ -997,9 +1018,24 @@ static void dp_bridge_atomic_enable(struct drm_bridge *bridge, struct drm_atomic
 		dp_stream_reset(dp);
 	ret = dp_link_up(dp);
 	if (ret) {
-		dev_err(dp->dev, "link training failed: %d\n", ret);
+		/*
+		 * Usually the sink went away under the modeset. Drop the link and
+		 * report the connector gone, so that the clients turn the CRTC off
+		 * instead of feeding a DECON that has no pixel clock. While HPD is
+		 * still asserted, probe the sink again (a few times only).
+		 */
+		dp->train_failures++;
+		dev_err(dp->dev, "link training failed: %d (%u in a row)\n", ret,
+			dp->train_failures);
+		dp_power_off(dp);
+		dp->status = connector_status_disconnected;
+		if (dp->hpd_req && dp->train_failures < DP_TRAIN_RETRIES)
+			schedule_work(&dp->hpd_work);
+		else
+			schedule_work(&dp->notify_work);
 		return;
 	}
+	dp->train_failures = 0;
 	dp_set_video_config(dp, &crtc_state->adjusted_mode);
 	dp_video_start(dp, false);
 	dev_info(dp->dev, "stream on: %ux%u@%d, pclk %d kHz\n",
@@ -1192,6 +1228,7 @@ static int exynos9820_dp_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	INIT_WORK(&dp->hpd_work, dp_hpd_work);
+	INIT_WORK(&dp->notify_work, dp_notify_work);
 	platform_set_drvdata(pdev, dp);
 
 	dp->regs = devm_platform_ioremap_resource(pdev, 0);
@@ -1258,6 +1295,7 @@ static void exynos9820_dp_remove(struct platform_device *pdev)
 	struct exynos9820_dp *dp = platform_get_drvdata(pdev);
 
 	cancel_work_sync(&dp->hpd_work);
+	cancel_work_sync(&dp->notify_work);
 	scoped_guard(mutex, &dp->lock)
 		dp_power_off(dp);
 	clk_bulk_disable_unprepare(ARRAY_SIZE(dp->clks), dp->clks);

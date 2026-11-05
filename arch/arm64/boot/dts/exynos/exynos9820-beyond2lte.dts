@@ -48,3 +48,15 @@
 &hsi2c10 {
 	status = "disabled";
 };
+
+/*
+ * No out-of-band hotplug from the Type-C DisplayPort altmode to the DRM
+ * connector: it runs a full fbdev reprobe and modeset in the max77705 event
+ * queue, which held a dock detach for 42 s behind a starved DECON. The DP
+ * bridge gets HPD from the Type-C mux state and notifies DRM from a work item.
+ */
+&usbc {
+	connector {
+		/delete-property/ displayport;
+	};
+};
