@@ -43,9 +43,9 @@ module_param_named(decons, exynos9820_drm_decon_mask, uint, 0444);
 MODULE_PARM_DESC(decons, "bitmask of DECON instances to drive (default 0x4 = DECON_T/DP; 0x5 adds DECON_F/panel)");
 
 /* bring-up switches for the DP stop/start sequence (see exynos9820_decon.c) */
-unsigned int exynos9820_drm_stab = 0x7;
+unsigned int exynos9820_drm_stab = 0xf;
 module_param_named(stab, exynos9820_drm_stab, uint, 0644);
-MODULE_PARM_DESC(stab, "bit 0: CRTC off before the bridge, bit 1: DECON_T reset after a stop, bit 2: DECON_T reset before an enable (default 0x7)");
+MODULE_PARM_DESC(stab, "bit 0: CRTC off before the bridge, bit 1: DECON_T reset after a stop, bit 2: DECON_T reset before an enable, bit 3: DECON_T reset even if it did not stop (default 0xf)");
 
 DEFINE_DRM_GEM_DMA_FOPS(exynos9820_drm_fops);
 

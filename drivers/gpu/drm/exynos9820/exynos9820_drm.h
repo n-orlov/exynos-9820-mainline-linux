@@ -145,6 +145,7 @@ extern unsigned int exynos9820_drm_stab;
 #define EXYNOS9820_STAB_CRTC_FIRST	BIT(0)
 #define EXYNOS9820_STAB_STOP_RESET	BIT(1)
 #define EXYNOS9820_STAB_ENABLE_RESET	BIT(2)
+#define EXYNOS9820_STAB_FORCE_RESET	BIT(3)
 
 extern struct platform_driver exynos9820_decon_driver;
 extern struct platform_driver exynos9820_dpp_driver;

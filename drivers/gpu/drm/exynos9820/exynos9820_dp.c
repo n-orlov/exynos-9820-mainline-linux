@@ -40,9 +40,12 @@
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_bridge.h>
 #include <drm/drm_connector.h>
+#include <drm/drm_drv.h>
 #include <drm/drm_edid.h>
 #include <drm/drm_fb_helper.h>
 #include <drm/drm_modes.h>
+#include <drm/drm_modeset_lock.h>
+#include <drm/drm_probe_helper.h>
 #include <drm/drm_print.h>
 
 #include "exynos9820_dp_regs.h"
@@ -70,6 +73,11 @@ static unsigned int stream_reset = 2;
 module_param(stream_reset, uint, 0644);
 MODULE_PARM_DESC(stream_reset, "before a stream is re-enabled: 0 nothing, 1 cycle SST1_VIDEO_FUNC_EN, 2 link software reset + retrain, 3 full power cycle");
 
+/* bring-up and recovery tests: make the next N trainings fail as clock recovery would */
+static unsigned int fail_training;
+module_param(fail_training, uint, 0644);
+MODULE_PARM_DESC(fail_training, "debug: fail the next N link trainings");
+
 struct exynos9820_dp_link {
 	unsigned int rate_khz;
 	unsigned int lanes;
@@ -79,8 +87,13 @@ struct exynos9820_dp_link {
 	u8 pre[4];
 };
 
-/* link training failures in a row before we stop re-probing the sink */
-#define DP_TRAIN_RETRIES	3
+/*
+ * Retrains after a failed training, with a modeset of the CRTC from the
+ * kernel each time: after 1, 2, 4, 8 and 16 s. Then the connector's link
+ * status goes BAD with a hotplug event, and only a new HPD, an IRQ_HPD that
+ * reports a lost link, a replug or a modeset from userspace tries again.
+ */
+#define DP_RETRAIN_MAX		5
 
 struct exynos9820_dp {
 	struct device *dev;
@@ -99,6 +112,7 @@ struct exynos9820_dp {
 	struct mutex lock;		/* hardware and the state below */
 	struct work_struct hpd_work;
 	struct work_struct notify_work;	/* hotplug to DRM, never from the Type-C path */
+	struct delayed_work retrain_work;
 
 	/* requested through the Type-C switches or sysfs */
 	bool hpd_req;
@@ -116,6 +130,10 @@ struct exynos9820_dp {
 	bool stream_used;	/* a stream ran since the last reset: reset before the next one */
 	bool bist_on;
 	unsigned int train_failures;	/* in a row; a fresh HPD clears them */
+	bool link_failed;	/* the last enable did not train: the stream is a placeholder */
+	bool link_bad_sent;	/* link status BAD and a hotplug sent for this run of failures */
+	struct drm_crtc *crtc;	/* of the last enable, for the retrain modeset */
+	struct drm_connector *connector;
 	struct drm_display_mode mode;
 };
 
@@ -505,7 +523,8 @@ static int dp_train_clock_recovery(struct exynos9820_dp *dp)
 			if (dp->link.swing[i] != 3)
 				break;
 		if (i == dp->link.lanes) {
-			dev_err(dp->dev, "clock recovery failed at maximum swing\n");
+			dev_err(dp->dev, "clock recovery failed at maximum swing: lane status %02x %02x, adjust %02x %02x\n",
+				status[0], status[1], status[4], status[5]);
 			return -EIO;
 		}
 		memcpy(last_swing, dp->link.swing, sizeof(last_swing));
@@ -614,6 +633,13 @@ static int dp_link_up(struct exynos9820_dp *dp)
 	if (ret < 0)
 		return ret;
 	usleep_range(2000, 3000);
+
+	if (fail_training) {
+		fail_training--;
+		dev_warn(dp->dev, "training failed on purpose (fail_training, %u more)\n",
+			 fail_training);
+		return -EIO;
+	}
 
 	lanes = min3(dp_pin_lanes(dp->pin), max_lanes,
 		     (unsigned int)drm_dp_max_lane_count(dp->dpcd));
@@ -775,10 +801,66 @@ static void dp_video_stop(struct exynos9820_dp *dp)
 	dp->bist_on = false;
 }
 
+/*
+ * After a failed training: run the stream on the untrained link anyway. The
+ * controller is the timing master and clocks from its own link PLL, so it
+ * keeps pulling DECON_T's pixels; without a puller DECON_T neither starts a
+ * frame nor reaches idle when it is stopped, and stays wedged in RUN through
+ * every later disable and enable. The sink sees no valid link and stays
+ * black until the retrain.
+ */
+static void dp_placeholder_stream(struct exynos9820_dp *dp, const struct drm_display_mode *mode)
+{
+	unsigned int lanes = min3(dp_pin_lanes(dp->pin), max_lanes,
+				  (unsigned int)drm_dp_max_lane_count(dp->dpcd) ?: 1U);
+	unsigned int rate = min(max_rate_khz, 270000U);
+
+	if (lanes == 3)
+		lanes = 2;
+	dp->link.rate_khz = rate;
+	dp->link.lanes = lanes;
+	dp->link.trained = false;
+	dp_write(dp, SYSTEM_MAIN_LINK_LANE_COUNT, lanes);
+	if (dp_phy_set_link(dp, rate, lanes))
+		dev_err(dp->dev, "link PLL for the placeholder stream\n");
+	dp_set_lane_map(dp);
+	dp_set_training_pattern(dp, 0);
+	dp_set_video_config(dp, mode);
+	dp_video_start(dp, false);
+	dev_warn(dp->dev, "placeholder stream on the untrained link: %ux%u, %u kHz x%u\n",
+		 mode->hdisplay, mode->vdisplay, rate, lanes);
+}
+
 /* ---------------------------------------------------------------------------
  * Hot plug: from the Type-C mode switch (the DisplayPort alternate mode
  * driver), or from sysfs for bring-up
  */
+
+/*
+ * A sink IRQ_HPD (or a repeated HPD) while the stream runs: if the sink lost
+ * clock recovery or equalisation, or the last enable never trained, retrain
+ * through a modeset now instead of leaving the screen black.
+ */
+static void dp_check_link(struct exynos9820_dp *dp)
+{
+	u8 status[DP_LINK_STATUS_SIZE];
+
+	lockdep_assert_held(&dp->lock);
+	if (!dp->video_on || dp->bist_on)
+		return;
+	if (!dp->link_failed) {
+		if (drm_dp_dpcd_read_link_status(&dp->aux, status) < 0)
+			return;
+		if (drm_dp_channel_eq_ok(status, dp->link.lanes))
+			return;
+		dev_warn(dp->dev, "sink lost the link (lane status %02x %02x %02x): retrain\n",
+			 status[0], status[1], status[2]);
+		dp->link_failed = true;
+	}
+	dp->train_failures = 0;
+	dp->link_bad_sent = false;
+	mod_delayed_work(system_dfl_wq, &dp->retrain_work, msecs_to_jiffies(100));
+}
 
 static void dp_hpd_update(struct exynos9820_dp *dp)
 {
@@ -800,10 +882,12 @@ static void dp_hpd_update(struct exynos9820_dp *dp)
 					 drm_dp_max_lane_count(dp->dpcd),
 					 drm_dp_tps3_supported(dp->dpcd) ? ", TPS3" : "");
 				dp->status = connector_status_connected;
+				dp_check_link(dp);
 			}
 		} else {
 			dp_power_off(dp);
 			dp->status = connector_status_disconnected;
+			dp->link_failed = false;
 		}
 	}
 	schedule_work(&dp->notify_work);
@@ -843,6 +927,64 @@ static void dp_hpd_work(struct work_struct *work)
 	struct exynos9820_dp *dp = container_of(work, struct exynos9820_dp, hpd_work);
 
 	dp_hpd_update(dp);
+}
+
+/*
+ * Retrain after a failed (or lost) link: a full modeset of the CRTC, so that
+ * DECON_T is stopped while the placeholder stream still pulls and the
+ * bridge enable trains from a fresh PHY. When the retrains run out, mark the
+ * link BAD and send a hotplug: userspace (X, a compositor) sets the mode
+ * again, which is one more try, and the link status goes GOOD with it.
+ */
+static void dp_retrain_work(struct work_struct *work)
+{
+	struct exynos9820_dp *dp = container_of(to_delayed_work(work), struct exynos9820_dp,
+						retrain_work);
+	struct drm_device *drm = dp->bridge.dev;
+	struct drm_modeset_acquire_ctx ctx;
+	struct drm_connector *connector;
+	struct drm_crtc *crtc;
+	bool give_up, failed;
+	int ret;
+
+	if (!drm)
+		return;
+	scoped_guard(mutex, &dp->lock) {
+		if (!dp->hpd_req || !dp->link_failed || !dp->powered)
+			return;
+		crtc = dp->crtc;
+		connector = dp->connector;
+		give_up = dp->train_failures > DP_RETRAIN_MAX;
+		if (give_up) {
+			if (dp->link_bad_sent)
+				return;
+			dp->link_bad_sent = true;
+		}
+	}
+	if (!crtc || !connector)
+		return;
+
+	DRM_MODESET_LOCK_ALL_BEGIN(drm, ctx, 0, ret);
+	if (give_up) {
+		drm_connector_set_link_status_property(connector, DRM_MODE_LINK_STATUS_BAD);
+	} else if (crtc->state->active && connector->state->crtc == crtc) {
+		dev_info(dp->dev, "retrain %u of %u\n", dp->train_failures, DP_RETRAIN_MAX);
+		ret = drm_atomic_helper_reset_crtc(crtc, &ctx);
+	}
+	DRM_MODESET_LOCK_ALL_END(drm, ctx, ret);
+	if (ret)
+		dev_err(dp->dev, "retrain modeset: %d\n", ret);
+
+	if (give_up) {
+		dev_err(dp->dev, "link down after %u retrains: link status BAD, waiting for a new HPD or modeset\n",
+			DP_RETRAIN_MAX);
+		drm_kms_helper_hotplug_event(drm);
+		return;
+	}
+	scoped_guard(mutex, &dp->lock)
+		failed = dp->link_failed;
+	if (!failed)
+		dev_info(dp->dev, "link recovered by the retrain\n");
 }
 
 /* ---------------------------------------------------------------------------
@@ -886,8 +1028,10 @@ static int dp_typec_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *s
 		}
 		if (pin)
 			dp->pin = pin;
-		if (hpd != dp->hpd_req)
+		if (hpd != dp->hpd_req) {
 			dp->train_failures = 0;
+			dp->link_bad_sent = false;
+		}
 		dp->hpd_req = hpd;
 		dev_dbg(dp->dev, "typec mux: mode %lu pin %c hpd %d\n", state->mode,
 			pin ?: '-', hpd);
@@ -1023,33 +1167,58 @@ static void dp_bridge_atomic_enable(struct drm_bridge *bridge, struct drm_atomic
 	crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
 
 	guard(mutex)(&dp->lock);
+	dp->crtc = crtc;
+	dp->connector = connector;
 	if (!dp->powered) {
 		dev_err(dp->dev, "enable without a powered link\n");
 		return;
 	}
 	dp_video_stop(dp);
-	if (dp->stream_used)
+	if (dp->link_failed) {
+		/*
+		 * The last training failed: start from a fresh PHY and sink
+		 * state (the vendor driver resets the PHY before each try).
+		 * DECON_T is not started yet, so nothing waits for pixels.
+		 */
+		dp_power_off(dp);
+		msleep(20);
+		ret = dp_power_on(dp);
+		if (!ret)
+			ret = drm_dp_read_dpcd_caps(&dp->aux, dp->dpcd);
+		if (ret) {
+			dev_err(dp->dev, "sink gone at the retrain: %d\n", ret);
+			dp_power_off(dp);
+			dp->status = connector_status_disconnected;
+			dp->link_failed = false;
+			schedule_work(&dp->notify_work);
+			return;
+		}
+	} else if (dp->stream_used) {
 		dp_stream_reset(dp);
+	}
 	ret = dp_link_up(dp);
 	if (ret) {
 		/*
-		 * Usually the sink went away under the modeset. Drop the link and
-		 * report the connector gone, so that the clients turn the CRTC off
-		 * instead of feeding a DECON that has no pixel clock. While HPD is
-		 * still asserted, probe the sink again (a few times only).
+		 * Keep the connector connected (HPD is what says whether a sink
+		 * is there) and DECON_T fed by a placeholder stream, then retry
+		 * with a backoff, see dp_retrain_work().
 		 */
 		dp->train_failures++;
+		dp->link_failed = true;
 		dev_err(dp->dev, "link training failed: %d (%u in a row)\n", ret,
 			dp->train_failures);
-		dp_power_off(dp);
-		dp->status = connector_status_disconnected;
-		if (dp->hpd_req && dp->train_failures < DP_TRAIN_RETRIES)
-			schedule_work(&dp->hpd_work);
-		else
-			schedule_work(&dp->notify_work);
+		dp_placeholder_stream(dp, &crtc_state->adjusted_mode);
+		if (dp->hpd_req)
+			mod_delayed_work(system_dfl_wq, &dp->retrain_work,
+					 dp->train_failures > DP_RETRAIN_MAX ? 0 :
+					 secs_to_jiffies(1U << (dp->train_failures - 1)));
 		return;
 	}
+	if (dp->link_failed)
+		dev_info(dp->dev, "link trained after %u failed tries\n", dp->train_failures);
 	dp->train_failures = 0;
+	dp->link_failed = false;
+	dp->link_bad_sent = false;
 	dp_set_video_config(dp, &crtc_state->adjusted_mode);
 	dp_video_start(dp, false);
 	dev_info(dp->dev, "stream on: %ux%u@%d, pclk %d kHz\n",
@@ -1165,9 +1334,10 @@ static ssize_t link_status_show(struct device *dev, struct device_attribute *att
 
 	scoped_cond_guard(mutex_intr, return -ERESTARTSYS, &dp->lock)
 		return sysfs_emit(buf,
-				  "powered %d connected %d trained %d rate %u lanes %u swing %u %u pre %u %u video %d bist %d mode %ux%u@%d\n",
+				  "powered %d connected %d trained %d failed %d/%u rate %u lanes %u swing %u %u pre %u %u video %d bist %d mode %ux%u@%d\n",
 				  dp->powered, dp->status == connector_status_connected,
-				  dp->link.trained, dp->link.rate_khz, dp->link.lanes,
+				  dp->link.trained, dp->link_failed, dp->train_failures,
+				  dp->link.rate_khz, dp->link.lanes,
 				  dp->link.swing[0], dp->link.swing[1], dp->link.pre[0],
 				  dp->link.pre[1], dp->video_on, dp->bist_on, dp->mode.hdisplay,
 				  dp->mode.vdisplay,
@@ -1243,6 +1413,7 @@ static int exynos9820_dp_probe(struct platform_device *pdev)
 		return ret;
 	INIT_WORK(&dp->hpd_work, dp_hpd_work);
 	INIT_WORK(&dp->notify_work, dp_notify_work);
+	INIT_DELAYED_WORK(&dp->retrain_work, dp_retrain_work);
 	platform_set_drvdata(pdev, dp);
 
 	dp->regs = devm_platform_ioremap_resource(pdev, 0);
@@ -1310,6 +1481,7 @@ static void exynos9820_dp_remove(struct platform_device *pdev)
 
 	cancel_work_sync(&dp->hpd_work);
 	cancel_work_sync(&dp->notify_work);
+	cancel_delayed_work_sync(&dp->retrain_work);
 	scoped_guard(mutex, &dp->lock)
 		dp_power_off(dp);
 	clk_bulk_disable_unprepare(ARRAY_SIZE(dp->clks), dp->clks);

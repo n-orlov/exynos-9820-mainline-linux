@@ -361,6 +361,18 @@ static void decon_hw_stop(struct exynos9820_decon *decon)
 		    INT_PEND_EXTRA);
 	if (!decon->cmd_mode && stopped && (exynos9820_drm_stab & EXYNOS9820_STAB_STOP_RESET))
 		decon_hw_sw_reset(decon);
+	else if (!decon->cmd_mode && !stopped &&
+		 (exynos9820_drm_stab & EXYNOS9820_STAB_FORCE_RESET)) {
+		/*
+		 * Nothing pulls pixels (the DP link failed to train, or went away
+		 * under the stream), so neither stop can reach idle and the DECON
+		 * stays in RUN through every later disable and enable. The DPPs
+		 * are reset already; reset the DECON anyway, as the only way back.
+		 */
+		decon_hw_sw_reset(decon);
+		dev_warn(decon->dev, "forced software reset of a running DECON: GC %#x\n",
+			 decon_read(decon, GLOBAL_CONTROL));
+	}
 	decon->running = false;
 	decon->adopted = false;
 }
