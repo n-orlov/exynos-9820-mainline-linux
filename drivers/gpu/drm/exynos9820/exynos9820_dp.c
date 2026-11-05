@@ -837,26 +837,26 @@ static void dp_placeholder_stream(struct exynos9820_dp *dp, const struct drm_dis
  */
 
 /*
- * A sink IRQ_HPD (or a repeated HPD) while the stream runs: if the sink lost
- * clock recovery or equalisation, or the last enable never trained, retrain
- * through a modeset now instead of leaving the screen black.
+ * A sink IRQ_HPD (or a repeated HPD) while a trained stream runs: if the sink
+ * lost clock recovery or equalisation, retrain through a modeset now instead
+ * of leaving the screen black. Not while a failed link is being retried: the
+ * dock sends an IRQ_HPD after every PHY power cycle, and restarting the count
+ * on it would retrain every second for ever instead of backing off.
  */
 static void dp_check_link(struct exynos9820_dp *dp)
 {
 	u8 status[DP_LINK_STATUS_SIZE];
 
 	lockdep_assert_held(&dp->lock);
-	if (!dp->video_on || dp->bist_on)
+	if (!dp->video_on || dp->bist_on || dp->link_failed || !dp->link.trained)
 		return;
-	if (!dp->link_failed) {
-		if (drm_dp_dpcd_read_link_status(&dp->aux, status) < 0)
-			return;
-		if (drm_dp_channel_eq_ok(status, dp->link.lanes))
-			return;
-		dev_warn(dp->dev, "sink lost the link (lane status %02x %02x %02x): retrain\n",
-			 status[0], status[1], status[2]);
-		dp->link_failed = true;
-	}
+	if (drm_dp_dpcd_read_link_status(&dp->aux, status) < 0)
+		return;
+	if (drm_dp_channel_eq_ok(status, dp->link.lanes))
+		return;
+	dev_warn(dp->dev, "sink lost the link (lane status %02x %02x %02x): retrain\n",
+		 status[0], status[1], status[2]);
+	dp->link_failed = true;
 	dp->train_failures = 0;
 	dp->link_bad_sent = false;
 	mod_delayed_work(system_dfl_wq, &dp->retrain_work, msecs_to_jiffies(100));
@@ -968,7 +968,8 @@ static void dp_retrain_work(struct work_struct *work)
 	if (give_up) {
 		drm_connector_set_link_status_property(connector, DRM_MODE_LINK_STATUS_BAD);
 	} else if (crtc->state->active && connector->state->crtc == crtc) {
-		dev_info(dp->dev, "retrain %u of %u\n", dp->train_failures, DP_RETRAIN_MAX);
+		dev_info(dp->dev, "retrain %u of %u\n", max(dp->train_failures, 1U),
+			 DP_RETRAIN_MAX);
 		ret = drm_atomic_helper_reset_crtc(crtc, &ctx);
 	}
 	DRM_MODESET_LOCK_ALL_END(drm, ctx, ret);
