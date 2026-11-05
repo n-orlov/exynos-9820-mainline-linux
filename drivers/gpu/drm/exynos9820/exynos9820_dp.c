@@ -41,6 +41,7 @@
 #include <drm/drm_bridge.h>
 #include <drm/drm_connector.h>
 #include <drm/drm_edid.h>
+#include <drm/drm_fb_helper.h>
 #include <drm/drm_modes.h>
 #include <drm/drm_print.h>
 
@@ -819,9 +820,22 @@ static void dp_notify_work(struct work_struct *work)
 	struct exynos9820_dp *dp = container_of(work, struct exynos9820_dp, notify_work);
 	enum drm_connector_status status;
 
+	struct drm_fb_helper *fbh = dp->bridge.dev ? dp->bridge.dev->fb_helper : NULL;
+	bool deferred = fbh && fbh->deferred_setup;
+
 	scoped_guard(mutex, &dp->lock)
 		status = dp->status;
 	drm_bridge_hpd_notify(&dp->bridge, status);
+
+	/*
+	 * Nothing is connected at boot, so fbdev defers its setup, and the first
+	 * hotplug only creates fb1: fbcon stays on simpledrm's fb0, so nothing
+	 * sets a mode on it and the DP stream starts only on the next hotplug
+	 * (a sink IRQ_HPD, 10 s later with the dock, or never). Send that
+	 * second hotplug now; it probes and modesets fb1.
+	 */
+	if (deferred && status == connector_status_connected && !fbh->deferred_setup)
+		drm_bridge_hpd_notify(&dp->bridge, status);
 }
 
 static void dp_hpd_work(struct work_struct *work)
